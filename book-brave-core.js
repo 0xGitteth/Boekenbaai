@@ -126,7 +126,8 @@ function safeDiagnostic(d){
   if(!d||typeof d!=='object')return null;
   return {apiOk:d.apiOk===true,apiElapsedMs:boundedNumber(d.apiElapsedMs),elapsedMs:boundedNumber(d.elapsedMs),
     httpStatus:boundedNumber(d.httpStatus,599),errorCode:safeCode(d.errorCode),
-    candidates:boundedNumber(d.candidates,100),verifiedPages:boundedNumber(d.verifiedPages,100)};
+    candidates:boundedNumber(d.candidates,100),verifiedPages:boundedNumber(d.verifiedPages,100),
+    query:typeof d.query==='string'?d.query.slice(0,350):'',structuredResults:boundedNumber(d.structuredResults,100)};
 }
 function recordBraveCheck(db,job,claim,{status,error=null,added=0,evidenceByBook=null,sourceFailures=[],diagnostic=null,now=new Date()}={}) {
   if(!db.bookEnrichmentChecks||typeof db.bookEnrichmentChecks!=='object'
@@ -257,6 +258,7 @@ function getJobPlan(db,job,{
     deferredWorks:Math.max(0,remaining.length-possible),
     approvedWorks:job.approvedKeys?.length||0,processedApproved:job.cursor||0,
     approvedMaxRequests:job.approval?.maxRequests||0,
+    lastApprovedMaxRequests:job.lastApprovedMaxRequests??null,
     approvedMonth:job.approval?.month||null,
     reservedRequests:job.requestsReserved||0,
     lastError:job.lastError||null,lastFailure,lastDiagnostic:job.lastDiagnostic||null,updatedAt:job.updatedAt||null,
@@ -300,6 +302,7 @@ function approveJob(db,id,{confirmed=false,expectedRequests,expectedMonth,easyCb
   job.approval={month:monthKey(now),maxRequests:expectedRequests,
     approvedAt:now.toISOString()};
   job.deferredKeys=[];job.consecutiveApiErrors=0;
+  job.lastApprovedMaxRequests=expectedRequests;
   job.requestsReserved=0;job.lastError=null;job.updatedAt=now.toISOString();
   return {ok:true,approvedWorks:keys.length,maxRequests:job.approval.maxRequests};
 }

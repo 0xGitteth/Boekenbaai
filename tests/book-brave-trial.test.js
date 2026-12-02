@@ -145,6 +145,41 @@ async function repeatFromAdmin(){
 }
 async function run(){
   await repeatFromAdmin();
+  // Production-shaped case: verified shop count 300, blocked product page
+  // with exact ISBN and 304, independently checked publisher description.
+  const {searchConflicts,descriptionLeads}=require('../book-brave-search-evidence');
+  const nijhuis={id:'conflict-book',title:'Bas Nijhuis. Niet zeiken, voetballen!',author:'Eddy van der Ley',metadataIsbn:'9789048846757',description:'',coverUrl:'',tags:[]};
+  const target={...nijhuis,isbn:nijhuis.metadataIsbn};
+  const shop={title:target.title,author:target.author,isbn:target.isbn,confidence:'isbn',pageCount:300,sourceUrl:'https://shop.example/book'};
+  const blocked={title:target.title+' | Webwinkel',url:'https://other.example/p/book',snippets:[target.isbn+' · 304 pagina’s. '+page.description]};
+  assert.deepEqual(searchConflicts(target,[blocked],[shop]),['pageCount']);
+  assert.ok(descriptionLeads(target,blocked).length);
+  assert.deepEqual(searchConflicts(target,[{...blocked,snippets:['9789048863228 · 304 pagina’s']}],[shop]),[]);
+  assert.deepEqual(searchConflicts(target,[{...blocked,url:'https://other.example/b/author'}],[shop]),[]);
+  const reviewDb={books:[nijhuis],braveUsage:{month:'2026-12',reserved:1}};
+  const review=addJob(reviewDb,[nijhuis.id],{source:'trial'});
+  review.state='paused';review.trialBudget.used=1;
+  const key=workKey(nijhuis);
+  storeTrialResult(review,{key,step:0},[shop],'',searchConflicts(target,[blocked],[shop]));
+  assert.deepEqual(preview(reviewDb,review,nijhuis).blockedFields,['pageCount']);
+  assert.equal(preview(reviewDb,review,nijhuis).changes.length,0);
+  storeTrialResult(review,{key,step:'manual'},[{...shop,isbn:'9789048863228',confidence:'title_author',description:page.description,sourceUrl:'https://publisher.example/book'}]);
+  const view=preview(reviewDb,review,nijhuis);
+  assert.ok(view.changes.some(c=>c.field==='description'));
+  assert.ok(!view.changes.some(c=>c.field==='pageCount'));
+  assert.equal(applyPreview(reviewDb,review,nijhuis,view.revision,new Set(),['pageCount']).ok,false);
+  assert.equal(applyPreview(reviewDb,review,nijhuis,view.revision,new Set(),['description']).ok,true);
+  assert.equal(nijhuis.description,page.description.trim());
+  assert.equal(nijhuis.pageCount,undefined);
+  assert.equal(reviewDb.braveUsage.reserved,1);
+  assert.equal(review.trialBudget.used,1);
+  assert.ok(!JSON.stringify(reviewDb).includes('304 pagina'));
+  const crossStep={...nijhuis,id:'cross-step',description:''};
+  const crossDb={books:[crossStep]},crossJob=addJob(crossDb,[crossStep.id],{source:'trial'});
+  const crossKey=workKey(crossStep);
+  storeTrialResult(crossJob,{key:crossKey,step:0},[shop]);
+  storeTrialResult(crossJob,{key:crossKey,step:2},[{...shop,pageCount:304,sourceUrl:'https://other.example/p/book'}]);
+  assert.ok(!preview(crossDb,crossJob,crossStep).changes.some(c=>c.field==='pageCount'));
   const fresh={id:'worker',metadataIsbn:isbn,title:book.title,author:book.author,tags:[],description:'',coverUrl:''};
   const live={books:[fresh]};
   const pilot=addJob(live,['worker'],{source:'trial'});

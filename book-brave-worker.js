@@ -3,7 +3,8 @@
 const {
   claimNext,finishClaim,claimIsCurrent,bookWorks,needsExtra,
 }=require('./book-brave-core');
-const {fetchBrave,discoverPages,selectImageResult}=require('./book-brave-fetch');
+const {fetchBrave,discoverPages,selectImageResult,queryFor}=require('./book-brave-fetch');
+const {searchConflicts}=require('./book-brave-search-evidence');
 
 const {updateFromPages}=require('./book-brave-page-apply');
 const {storeTrialResult,projectTrial}=require('./book-brave-trial');
@@ -68,7 +69,8 @@ function createBraveWorker({
       const diagnostic={apiElapsedMs,elapsedMs:Date.now()-started,apiOk:!bad,
         httpStatus:result.httpStatus,errorCode:result.errorCode,
         candidates:(Array.isArray(result.pages)?result.pages.length:0)+(Array.isArray(result.images)?result.images.length:0),
-        verifiedPages:pages.length};
+        verifiedPages:pages.length,query:queryFor(claim.step,claim),
+        structuredResults:(result.pages||[]).filter(p=>p.bookHints?.length).length};
       let outcome=null;
       // A legacy import can start during Brave's network request. Do not
       // modify ANY database fields (including progress/usage) until that
@@ -88,7 +90,9 @@ function createBraveWorker({
             const job=db.braveEnrichmentJobs.find(j=>j.id===claim.id);
             const books=bookWorks(db,job).get(claim.key)||[];
             const before=projectTrial(db,job,books,failedCovers);
-            storeTrialResult(job,claim,pages,imageUrl);
+            const previousPages=Object.values(job.trialResults?.[claim.key]||{}).flatMap(step=>step.pages||[]);
+            const blocked=searchConflicts(claim,result.pages,[...previousPages,...pages]);
+            storeTrialResult(job,claim,pages,imageUrl,blocked);
             const projected=projectTrial(db,job,books,failedCovers);
             const evidenceByBook=Object.create(null);
             let added=0;
@@ -101,7 +105,7 @@ function createBraveWorker({
               evidenceByBook[book.id]=(projected.evidenceByBook[book.id]||[]).filter(e=>changed.has(e.field)&&!seen.has(JSON.stringify(e)));
             }
             updated={added,newCover:false,evidenceByBook};
-          }else updated=updateFromPages(db,claim,pages,{imageUrl,failedCovers});
+          }else updated=updateFromPages(db,claim,pages,{imageUrl,failedCovers,blockedFields:new Set(searchConflicts(claim,result.pages,pages))});
           finishClaim(db,claim,{
             providerRemaining:result.providerRemaining,
             providerRemainingConfirmed:Number.isSafeInteger(result.providerRemaining),

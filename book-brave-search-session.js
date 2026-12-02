@@ -3,6 +3,7 @@
 // metadata, saved proposals or a database. No disk serialization.
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {candidateMayMatch,rankPublisherCandidates}=require('./book-brave-fetch');
+const {editionHints,descriptionLeads}=require('./book-brave-search-evidence');
 const TTL_MS=10*60*1000, MAX_ENTRIES=64;
 function createSearchSession({now=Date.now,ttlMs=TTL_MS,maxEntries=MAX_ENTRIES}={}){
   const entries=new Map();
@@ -23,7 +24,8 @@ function createSearchSession({now=Date.now,ttlMs=TTL_MS,maxEntries=MAX_ENTRIES}=
         const snippets=(Array.isArray(page.snippets)?page.snippets:[]).filter(v=>typeof v==='string'&&v.trim()).slice(0,6).map(v=>v.slice(0,650));
         const bookHints=(Array.isArray(page.bookHints)?page.bookHints:[]).filter(h=>h.isbn&&h.isbn===claim.isbn).slice(0,4);
         if(!snippets.length&&!bookHints.length)continue;
-        candidates.push({title:String(page.title||'').slice(0,250),url:u.href,snippets,bookHints});
+        candidates.push({title:String(page.title||'').slice(0,250),url:u.href,snippets,bookHints,
+          editionHints:editionHints(claim,page),descriptionLeads:descriptionLeads(claim,page)});
       }catch{/* no unsafe links */}
     }
     if(!candidates.length)return;
