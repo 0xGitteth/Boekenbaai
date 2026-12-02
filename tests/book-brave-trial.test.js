@@ -180,6 +180,54 @@ async function run(){
   storeTrialResult(crossJob,{key:crossKey,step:0},[shop]);
   storeTrialResult(crossJob,{key:crossKey,step:2},[{...shop,pageCount:304,sourceUrl:'https://other.example/p/book'}]);
   assert.ok(!preview(crossDb,crossJob,crossStep).changes.some(c=>c.field==='pageCount'));
+  // A fourth verified source must not resurrect a disputed field after
+  // the first source falls out of the three-page storage window.
+  const evictionBook={...nijhuis,id:'eviction',description:''};
+  const evictionDb={books:[evictionBook]},eviction=addJob(evictionDb,[evictionBook.id],{source:'trial'});
+  eviction.state='complete';
+  const conflictingFields=['pageCount','publisher','publishedYear','language'];
+  const firstSource={...shop,pageCount:304,publisher:'Uitgever A',publishedYear:2017,language:'en',sourceUrl:'https://first.example/book'};
+  const laterSource={...shop,pageCount:300,publisher:'Uitgever B',publishedYear:2018,language:'nl'};
+  for(let i=0;i<5;i++){
+    const source=i===0?firstSource:{...laterSource,sourceUrl:'https://later'+i+'.example/book',description:page.description};
+    const revision=preview(evictionDb,eviction,evictionBook).revision;
+    assert.ok(addTrialSource(evictionDb,eviction,evictionBook,revision,[source]).ok);
+    if(i>0){
+      const current=preview(evictionDb,eviction,evictionBook);
+      assert.deepEqual(new Set(current.blockedFields),new Set(conflictingFields));
+      assert.ok(!current.changes.some(change=>conflictingFields.includes(change.field)));
+      assert.ok(current.changes.some(change=>change.field==='description'));
+    }
+  }
+  const retained=eviction.trialResults[workKey(evictionBook)].manual;
+  assert.equal(retained.pages.length,3);
+  assert.ok(retained.pages.every(source=>source.pageCount===300));
+  const restored=JSON.parse(JSON.stringify(evictionDb));
+  const restoredJob=restored.braveEnrichmentJobs[0],restoredBook=restored.books[0];
+  const restoredView=preview(restored,restoredJob,restoredBook);
+  assert.deepEqual(new Set(restoredView.blockedFields),new Set(conflictingFields));
+  assert.equal(applyPreview(restored,restoredJob,restoredBook,restoredView.revision,new Set(),['pageCount']).ok,false);
+  assert.ok(applyPreview(restored,restoredJob,restoredBook,restoredView.revision,new Set(),['description']).ok);
+  assert.equal(restoredBook.pageCount,undefined);
+  assert.equal(restoredBook.description,page.description.trim());
+  // A refreshed source with the same URL is also deduplicated. Preserve
+  // the conflict before replacing its previous snapshot.
+  const sameDb={books:[{...evictionBook,id:'same-url'}]},sameBook=sameDb.books[0];
+  const sameJob=addJob(sameDb,[sameBook.id],{source:'trial'});
+  const sameKey=workKey(sameBook);
+  storeTrialResult(sameJob,{key:sameKey,step:0},[firstSource]);
+  storeTrialResult(sameJob,{key:sameKey,step:0},[{...laterSource,sourceUrl:firstSource.sourceUrl}]);
+  assert.equal(sameJob.trialResults[sameKey][0].pages.length,1);
+  assert.deepEqual(new Set(preview(sameDb,sameJob,sameBook).blockedFields),new Set(conflictingFields));
+  // Other editions and work-level descriptions cannot create an edition
+  // conflict. Identical verified values remain approvable.
+  const cleanDb={books:[{...evictionBook,id:'clean-source'}]},cleanBook=cleanDb.books[0];
+  const cleanJob=addJob(cleanDb,[cleanBook.id],{source:'trial'});
+  const cleanKey=workKey(cleanBook);
+  storeTrialResult(cleanJob,{key:cleanKey,step:0},[laterSource]);
+  storeTrialResult(cleanJob,{key:cleanKey,step:2},[{...firstSource,isbn:'9789048863228'},{...firstSource,confidence:'title_author'}, {...laterSource,sourceUrl:'https://same.example/book'}]);
+  assert.deepEqual(preview(cleanDb,cleanJob,cleanBook).blockedFields,[]);
+  assert.ok(preview(cleanDb,cleanJob,cleanBook).changes.some(change=>change.field==='pageCount'&&change.after===300));
   // Earlier search hints must also protect a later verified source when
   // the first search found no accessible page. Keep them session-only.
   const {createSearchSession,searchSession}=require('../book-brave-search-session');

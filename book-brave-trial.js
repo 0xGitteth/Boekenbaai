@@ -4,7 +4,7 @@ const {workKey,isbnOf}=require('./book-free-metadata');
 const {getCheck}=require('./book-enrichment-trial');
 const {comparison}=require('./book-enrichment-comparison');
 const {updateFromPages}=require('./book-brave-page-apply');
-const {EDITION_FIELDS,searchConflicts}=require('./book-brave-search-evidence');
+const {EDITION_FIELDS,searchConflicts,verifiedEditionConflicts}=require('./book-brave-search-evidence');
 const {searchSession}=require('./book-brave-search-session');
 const FIELDS=['description','publisher','pageCount','publishedYear','language','tags','enrichmentTags','enrichmentDescriptions','coverUrl'];
 function selectTrialBooks(db,ids,{sources=[],failedCovers=new Set(),expand=true}={}){
@@ -29,7 +29,7 @@ function storeTrialResult(job,claim,pages,imageUrl='',blockedFields=[]){
   const byStep=entries[claim.key]||={};
   const previous=byStep[claim.step]||{};
   // Only verified ORIGINAL page metadata, not search result payloads.
-  const unique=new Map();
+  const unique=new Map(),observations=[];
   for(const page of [...(previous.pages||[]),...(pages||[])]){
     if(!page||!['isbn','title_author'].includes(page.confidence))continue;
     const safe={};
@@ -38,10 +38,18 @@ function storeTrialResult(job,claim,pages,imageUrl='',blockedFields=[]){
     safe.publishedYear=Number.isSafeInteger(page.publishedYear)&&page.publishedYear>=1000&&page.publishedYear<=new Date().getFullYear()+1?page.publishedYear:null;
     safe.pageCount=Number.isSafeInteger(page.pageCount)&&page.pageCount>0&&page.pageCount<20000?page.pageCount:null;
     safe.tags=(Array.isArray(page.tags)?page.tags:[]).filter(t=>typeof t==='string').slice(0,16).map(t=>t.slice(0,70));
+    observations.push(safe);
     unique.set(JSON.stringify([safe.sourceUrl,safe.isbn,safe.description,safe.coverUrl]),safe);
   }
+  // Compute the conflict before deduplication and before the three-page
+  // storage limit. A repeated URL or a fourth source must not silently
+  // erase a known disagreement. Scope the block to this exact edition.
+  let editionIsbn='';
+  try{const identity=JSON.parse(claim.key);if(Array.isArray(identity)&&typeof identity[0]==='string')editionIsbn=identity[0];}catch{}
+  const otherPages=Object.entries(byStep).filter(([step])=>step!==String(claim.step)).flatMap(([,entry])=>entry.pages||[]);
+  const verifiedBlocks=verifiedEditionConflicts(editionIsbn,[...otherPages,...observations]);
   byStep[claim.step]={pages:[...unique.values()].slice(-3),imageUrl:typeof imageUrl==='string'?imageUrl.slice(0,1500):'',
-    blockedFields:[...new Set([...(previous.blockedFields||[]),...blockedFields])].filter(field=>EDITION_FIELDS.includes(field))};
+    blockedFields:[...new Set([...(previous.blockedFields||[]),...blockedFields,...verifiedBlocks])].filter(field=>EDITION_FIELDS.includes(field))};
 }
 // All trial source paths use the same comparison, including image searches
 // and manually verified pages. Only the conflict field names persist;
@@ -77,8 +85,9 @@ function projectTrial(db,job,books,failedCovers=new Set()){
   const results=job.trialResults?.[key]||{};
   const evidenceByBook=Object.create(null);
   const steps=['0','1','2','manual'].map(step=>results[step]).filter(Boolean);
-  const blockedFields=new Set(steps.flatMap(step=>step.blockedFields||[]));
   const pages=steps.flatMap(step=>step.pages||[]);
+  const blockedFields=new Set([...steps.flatMap(step=>step.blockedFields||[]),
+    ...verifiedEditionConflicts(isbnOf(books[0]),pages)]);
   const update=updateFromPages(clone,{key,bookIds:books.map(b=>b.id)},pages,{
     imageUrl:steps.find(step=>step.imageUrl)?.imageUrl||'',failedCovers,blockedFields});
   for(const [id,evidence] of Object.entries(update.evidenceByBook||{}))

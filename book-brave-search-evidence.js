@@ -36,6 +36,16 @@ function editionHints(target,candidate){
   }
   return values;
 }
+// One shared definition of verified edition disagreement for previews,
+// durable checkpoints and the original metadata writer.
+function verifiedEditionConflicts(isbn,pages){
+  if(!isValidIsbn(isbn))return [];
+  const wanted=toIsbn13(isbn);
+  const exact=(pages||[]).filter(page=>page?.confidence==='isbn'&&isValidIsbn(page.isbn)&&toIsbn13(page.isbn)===wanted);
+  return EDITION_FIELDS.filter(field=>new Set(exact.map(page=>page[field])
+    .filter(value=>value!==null&&value!==undefined&&String(value).trim()!=='')
+    .map(value=>String(value).trim().toLocaleLowerCase('nl-NL'))).size>1);
+}
 function searchConflicts(target,candidates,pages){
   const found=new Set();
   for(const page of pages||[]){
@@ -54,4 +64,4 @@ function descriptionLeads(target,candidate){
   // snippets, infer a summary, or pass them to the verified metadata writer.
   return [...new Set((candidate.snippets||[]).map(s=>narrativeDescription(s)).filter(Boolean))].slice(0,3);
 }
-module.exports={EDITION_FIELDS,editionHints,searchConflicts,descriptionLeads};
+module.exports={EDITION_FIELDS,editionHints,verifiedEditionConflicts,searchConflicts,descriptionLeads};

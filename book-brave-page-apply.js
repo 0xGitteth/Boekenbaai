@@ -5,6 +5,7 @@ const {comparison}=require('./book-enrichment-comparison');
 const {narrativeDescription}=require('./book-brave-description');
 const {approvedDescriptions,identity:descriptionIdentity}=require('./book-enrichment-content');
 const {normalizeLanguage}=require('./isbn-lookup-core-impl');
+const {verifiedEditionConflicts}=require('./book-brave-search-evidence');
 
 function addProvenance(book,field,source){
   if(!book.importProvenance||typeof book.importProvenance!=='object')
@@ -40,8 +41,8 @@ function updateFromPages(db,claim,pages,{imageUrl='',failedCovers=new Set(),bloc
     };
     const valid=(pages||[]).filter(page=>page&&['isbn','title_author'].includes(page.confidence));
     const editionPages=valid.filter(page=>isbn&&page.confidence==='isbn'&&isValidIsbn(page.isbn)&&toIsbn13(page.isbn)===isbn);
-    const disagreement=field=>new Set(editionPages.map(p=>p[field]).filter(v=>v!==null&&v!==undefined&&v!=='')
-      .map(v=>String(v).trim().toLocaleLowerCase('nl-NL'))).size>1;
+    const verifiedBlocks=new Set(verifiedEditionConflicts(isbn,editionPages));
+    const disagreement=field=>verifiedBlocks.has(field);
     for(const page of [...valid].sort((a,b)=>Number(editionPages.includes(b))-Number(editionPages.includes(a)))){
       if(!page||!['isbn','title_author'].includes(page.confidence))continue;
       const exactEdition=Boolean(isbn&&page.confidence==='isbn'&&isValidIsbn(page.isbn)&&toIsbn13(page.isbn)===isbn);
