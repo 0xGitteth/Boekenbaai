@@ -4,7 +4,8 @@ const {workKey,isbnOf}=require('./book-free-metadata');
 const {getCheck}=require('./book-enrichment-trial');
 const {comparison}=require('./book-enrichment-comparison');
 const {updateFromPages}=require('./book-brave-page-apply');
-const {EDITION_FIELDS}=require('./book-brave-search-evidence');
+const {EDITION_FIELDS,searchConflicts}=require('./book-brave-search-evidence');
+const {searchSession}=require('./book-brave-search-session');
 const FIELDS=['description','publisher','pageCount','publishedYear','language','tags','enrichmentTags','enrichmentDescriptions','coverUrl'];
 function selectTrialBooks(db,ids,{sources=[],failedCovers=new Set(),expand=true}={}){
   if(!Array.isArray(ids)||!ids.length||ids.some(id=>typeof id!=='string'))return {ok:false,error:'invalid_selection'};
@@ -41,6 +42,33 @@ function storeTrialResult(job,claim,pages,imageUrl='',blockedFields=[]){
   }
   byStep[claim.step]={pages:[...unique.values()].slice(-3),imageUrl:typeof imageUrl==='string'?imageUrl.slice(0,1500):'',
     blockedFields:[...new Set([...(previous.blockedFields||[]),...blockedFields])].filter(field=>EDITION_FIELDS.includes(field))};
+}
+// All trial source paths use the same comparison, including image searches
+// and manually verified pages. Only the conflict field names persist;
+// previous excerpts themselves remain in the expiring search session.
+function storeTrialResearch(job,claim,pages,imageUrl='',candidates=[],session=searchSession){
+  const priorPages=Object.values(job.trialResults?.[claim.key]||{}).flatMap(step=>step.pages||[]);
+  const priorCandidates=session.view(job.id,claim.key).flatMap(group=>group.candidates);
+  const blocked=searchConflicts(claim,[...priorCandidates,...(Array.isArray(candidates)?candidates:[])],[...priorPages,...(pages||[])]);
+  storeTrialResult(job,claim,pages,imageUrl,blocked);
+}
+function canVerifyTrialSource(job){
+  // trialReviewedAt is also set automatically when there were no proposals.
+  // Only an explicit dismissal closes independent source verification.
+  return Boolean(job?.source==='trial'&&!job.inFlight&&!job.trialDismissedAt
+    &&['paused','complete','awaiting_approval'].includes(job.state));
+}
+function addTrialSource(db,job,book,revision,pages,failedCovers=new Set(),session=searchSession){
+  if(!canVerifyTrialSource(job)||!book||preview(db,job,book,failedCovers)?.revision!==revision)
+    return {ok:false,error:'stale_preview'};
+  if(!Array.isArray(pages)||!pages.length)return {ok:false,error:'no_source'};
+  const key=workKey(book);
+  storeTrialResearch(job,{key,step:'manual',isbn:isbnOf(book),title:book.title,author:book.author},pages,'',[],session);
+  // Reopen review only for genuinely new proposals, not the paid search.
+  if((db.books||[]).some(copy=>preview(db,job,copy,failedCovers)?.changes.length))
+    delete job.trialReviewedAt;
+  job.updatedAt=new Date().toISOString();
+  return {ok:true,verified:pages.length};
 }
 function projectTrial(db,job,books,failedCovers=new Set()){
   const projected=structuredClone(books);
@@ -110,4 +138,4 @@ function dismissTrial(db,job,now=new Date()){
   releaseTrialCheckpoints(db,job);
   return {ok:true};
 }
-module.exports={selectTrialBooks,storeTrialResult,projectTrial,preview,applyPreview,pendingTrialReview,dismissTrial,releaseTrialCheckpoints};
+module.exports={selectTrialBooks,storeTrialResult,storeTrialResearch,canVerifyTrialSource,addTrialSource,projectTrial,preview,applyPreview,pendingTrialReview,dismissTrial,releaseTrialCheckpoints};

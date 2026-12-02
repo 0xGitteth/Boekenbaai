@@ -7,7 +7,7 @@ const {fetchBrave,discoverPages,selectImageResult,queryFor}=require('./book-brav
 const {searchConflicts}=require('./book-brave-search-evidence');
 
 const {updateFromPages}=require('./book-brave-page-apply');
-const {storeTrialResult,projectTrial}=require('./book-brave-trial');
+const {storeTrialResearch,projectTrial}=require('./book-brave-trial');
 const {searchSession}=require('./book-brave-search-session');
 
 function createBraveWorker({
@@ -90,9 +90,7 @@ function createBraveWorker({
             const job=db.braveEnrichmentJobs.find(j=>j.id===claim.id);
             const books=bookWorks(db,job).get(claim.key)||[];
             const before=projectTrial(db,job,books,failedCovers);
-            const previousPages=Object.values(job.trialResults?.[claim.key]||{}).flatMap(step=>step.pages||[]);
-            const blocked=searchConflicts(claim,result.pages,[...previousPages,...pages]);
-            storeTrialResult(job,claim,pages,imageUrl,blocked);
+            storeTrialResearch(job,claim,pages,imageUrl,result.pages);
             const projected=projectTrial(db,job,books,failedCovers);
             const evidenceByBook=Object.create(null);
             let added=0;

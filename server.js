@@ -27,7 +27,7 @@ const {keyOf:trialIdentity,recordCheck:recordTrialCheck,shouldProbe:shouldTrialP
   catalogue:trialCatalogue}=require('./book-enrichment-trial');
 
 const { addJob, currentUsage, reconcileLegacyBudget, getJobPlan, approveJob } = require('./book-brave-core');
-const {selectTrialBooks,preview:braveTrialPreview,applyPreview:applyBraveTrial,pendingTrialReview,dismissTrial,storeTrialResult}=require('./book-brave-trial');
+const {selectTrialBooks,preview:braveTrialPreview,applyPreview:applyBraveTrial,pendingTrialReview,dismissTrial,canVerifyTrialSource,addTrialSource}=require('./book-brave-trial');
 const {discoverPages:discoverBraveSource}=require('./book-brave-fetch');
 const {searchSession:braveSearchSession}=require('./book-brave-search-session');
 const { readBookImportWorkbook, mapImportRow } = require('./book-import-workbook');
@@ -5856,8 +5856,7 @@ async function handleApi(req, res, requestUrl) {
           return sendJson(res,400,{message:'Bevestig de oorspronkelijke bron voor dit boek.'});
         const snapshot=loadDb(),job=snapshot.braveEnrichmentJobs?.find(j=>j.id===braveTrialPath[1]&&j.source==='trial');
         const book=snapshot.books.find(b=>b.id===body.bookId);
-        const eligible=j=>j&&!j.inFlight&&!j.trialDismissedAt&&!j.trialReviewedAt&&['paused','complete','awaiting_approval'].includes(j.state);
-        if(collectionPaused()||!eligible(job)||!book||braveTrialPreview(snapshot,job,book,exhaustedCoverSourceUrls())?.revision!==body.revision)
+        if(collectionPaused()||!canVerifyTrialSource(job)||!book||braveTrialPreview(snapshot,job,book,exhaustedCoverSourceUrls())?.revision!==body.revision)
           return sendJson(res,409,{message:'Vernieuw de proef voordat je een bron controleert.'});
         const target={title:book.title,author:book.author,isbn:require('./book-free-metadata').isbnOf(book),publisher:book.publisher||''};
         const failures=[];
@@ -5868,10 +5867,8 @@ async function handleApi(req, res, requestUrl) {
           if(collectionPaused()||['running','paused','partial','ready'].includes(db.freeEnrichmentRun?.state))return db;
           const current=db.braveEnrichmentJobs?.find(j=>j.id===job.id&&j.source==='trial');
           const copy=db.books.find(b=>b.id===body.bookId);
-          if(!eligible(current)||!copy||braveTrialPreview(db,current,copy,exhaustedCoverSourceUrls())?.revision!==body.revision)return db;
-          storeTrialResult(current,{key:require('./book-free-metadata').workKey(copy),step:'manual'},pages);
-          current.updatedAt=new Date().toISOString();
-          saved=true;return db;
+          const outcome=addTrialSource(db,current,copy,body.revision,pages,exhaustedCoverSourceUrls());
+          saved=outcome.ok;return db;
         }});
         return sendJson(res,saved?200:409,saved?{ok:true,verified:pages.length}:{message:'De proef is gewijzigd. Vernieuw het scherm.'});
       }

@@ -1,7 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {addJob,getJobPlan,approveJob,claimNext,finishClaim,getBraveCheck}=require('../book-brave-core');
-const {selectTrialBooks,storeTrialResult,projectTrial,preview,applyPreview,pendingTrialReview,dismissTrial}=require('../book-brave-trial');
+const {selectTrialBooks,storeTrialResult,storeTrialResearch,canVerifyTrialSource,addTrialSource,projectTrial,preview,applyPreview,pendingTrialReview,dismissTrial}=require('../book-brave-trial');
 const {recordCheck}=require('../book-enrichment-trial');
 const {workKey}=require('../book-free-metadata');
 const {createBraveWorker}=require('../book-brave-worker');
@@ -180,6 +180,78 @@ async function run(){
   storeTrialResult(crossJob,{key:crossKey,step:0},[shop]);
   storeTrialResult(crossJob,{key:crossKey,step:2},[{...shop,pageCount:304,sourceUrl:'https://other.example/p/book'}]);
   assert.ok(!preview(crossDb,crossJob,crossStep).changes.some(c=>c.field==='pageCount'));
+  // Earlier search hints must also protect a later verified source when
+  // the first search found no accessible page. Keep them session-only.
+  const {createSearchSession,searchSession}=require('../book-brave-search-session');
+  let clock=1000;
+  const session=createSearchSession({now:()=>clock,ttlMs:1000});
+  const delayedBook={...nijhuis,id:'delayed',description:''};
+  const delayedDb={books:[delayedBook]},delayed=addJob(delayedDb,[delayedBook.id],{source:'trial'});
+  const delayedClaim={...target,id:delayed.id,key:workKey(delayedBook),source:'trial',step:0};
+  session.remember(delayedClaim,[blocked]);
+  storeTrialResearch(delayed,delayedClaim,[],'',[blocked],session);
+  assert.deepEqual(preview(delayedDb,delayed,delayedBook).blockedFields,[]);
+  storeTrialResearch(delayed,{...delayedClaim,step:1},[shop],'',[],session);
+  assert.deepEqual(preview(delayedDb,delayed,delayedBook).blockedFields,['pageCount']);
+  assert.ok(!JSON.stringify(delayedDb).includes('304 pagina'));
+  clock=2001;
+  assert.deepEqual(session.view(delayed.id,delayedClaim.key),[]);
+  assert.deepEqual(preview(delayedDb,delayed,delayedBook).blockedFields,['pageCount']);
+  // Complete a real planner cycle with no proposals. The automatic review
+  // timestamp must not prevent a free source check or authorize paid work.
+  const manualBook={...nijhuis,id:'manual-later',description:''};
+  const manualDb={books:[manualBook]};
+  const manual=addJob(manualDb,[manualBook.id],{source:'trial'});
+  assert.equal(approveJob(manualDb,manual.id,{confirmed:true,expectedRequests:3,expectedMonth:'2026-11',braveConfigured:true,now,env}).ok,true);
+  let emptyClaim;
+  while((emptyClaim=claimNext(manualDb,{now,env}))){
+    if(emptyClaim.step===0)searchSession.remember(emptyClaim,[blocked]);
+    finishClaim(manualDb,emptyClaim,{status:'no_result'});
+  }
+  assert.equal(manual.state,'complete');
+  assert.ok(manual.trialReviewedAt);
+  assert.equal(canVerifyTrialSource(manual),true);
+  assert.equal(pendingTrialReview(manualDb),false);
+  const ledger=JSON.stringify(manualDb.braveUsage),budget=JSON.stringify(manual.trialBudget);
+  const manualRevision=preview(manualDb,manual,manualBook).revision;
+  assert.equal(addTrialSource(manualDb,manual,manualBook,'stale',[shop]).ok,false);
+  assert.equal(addTrialSource(manualDb,manual,manualBook,manualRevision,[{...shop,description:page.description}]).ok,true);
+  const manualView=preview(manualDb,manual,manualBook);
+  assert.deepEqual(manualView.blockedFields,['pageCount']);
+  assert.ok(manualView.changes.some(c=>c.field==='description'));
+  assert.ok(!manualView.changes.some(c=>c.field==='pageCount'));
+  assert.equal(pendingTrialReview(manualDb),true);
+  assert.equal(manual.trialReviewedAt,undefined);
+  assert.equal(manual.state,'complete');
+  assert.equal(manual.approval,null);
+  assert.equal(claimNext(manualDb,{now,env}),null);
+  assert.equal(JSON.stringify(manualDb.braveUsage),ledger);
+  assert.equal(JSON.stringify(manual.trialBudget),budget);
+  assert.equal(manualBook.description,'');
+  assert.equal(dismissTrial(manualDb,manual).ok,true);
+  assert.equal(canVerifyTrialSource(manual),false);
+  assert.equal(addTrialSource(manualDb,manual,manualBook,manualView.revision,[shop]).ok,false);
+  searchSession.clear(manual.id);
+  // Run the actual asynchronous worker across web and image steps.
+  const laterBook={...nijhuis,id:'worker-later',description:''};
+  const laterDb={books:[laterBook]},later=addJob(laterDb,[laterBook.id],{source:'trial'});
+  const liveNow=new Date(),liveMonth=liveNow.toISOString().slice(0,7);
+  assert.ok(approveJob(laterDb,later.id,{confirmed:true,expectedRequests:2,expectedMonth:liveMonth,braveConfigured:true,now:liveNow,env}).ok);
+  const seenSteps=[];
+  const laterWorker=createBraveWorker({apiKey:'mock',loadDb:()=>laterDb,commit:async fn=>fn(laterDb),delayMs:50,
+    fetchSearch:async step=>{seenSteps.push(step);return step===0?{pages:[blocked]}:{images:[{title:target.title,pageUrl:shop.sourceUrl}]};},
+    findPages:async result=>result.pages?.some(p=>p.url===shop.sourceUrl)?[{...shop,description:page.description}]:[],
+  });
+  laterWorker.schedule(50);
+  await new Promise(resolve=>setTimeout(resolve,400));
+  laterWorker.stop();
+  assert.deepEqual(seenSteps,[0,1]);
+  assert.deepEqual(preview(laterDb,later,laterBook).blockedFields,['pageCount']);
+  assert.ok(!preview(laterDb,later,laterBook).changes.some(c=>c.field==='pageCount'));
+  assert.ok(preview(laterDb,later,laterBook).changes.some(c=>c.field==='description'));
+  assert.equal(laterDb.braveUsage.reserved,2);
+  assert.equal(laterBook.description,'');
+  searchSession.clear(later.id);
   const fresh={id:'worker',metadataIsbn:isbn,title:book.title,author:book.author,tags:[],description:'',coverUrl:''};
   const live={books:[fresh]};
   const pilot=addJob(live,['worker'],{source:'trial'});
