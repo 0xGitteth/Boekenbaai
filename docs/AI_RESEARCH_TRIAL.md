@@ -44,3 +44,85 @@ Controlled text-model benchmark: select a configured exact provider/model in the
 2026-12-03: Review follow-up: expired research leases are reconciled inside the local rollback transaction, before the active-job check. Benchmarks may evict only disposable benchmark history; normal research removes disposable benchmarks first. Neither a full benchmark history nor an interrupted benchmark causes a regular completed job to be removed by a new benchmark. Regression tests cover the 600-job retention boundary.
 
 Small free-tier context: the optional server-side `analysisInputBytes` field in BOEKENBAAI_AI_RESEARCH_CONFIG accepts integers 2000–24000 (default 24000). It bounds the actual UTF-8 JSON model input, including encoding overhead, while retaining prefixes from multiple independently verified sources. The provider reservation still includes the system instruction, output allowance and safety overhead. Benchmark protocol v2 always uses 3800 input bytes for equal comparisons; source count and hash describe the actual submitted corpus. For initial Groq tests, use 3800 if the verified account TPM supports the complete conservative reservation; never raise a provider quota just to make a task fit. Broader input can be configured after verifying a higher free limit. Clipping is a bounded first analysis, not a claim that all source information has been read.
+
+
+## Eerste echte proef: Groq + Tavily (voorbereid op 3 december 2026)
+
+Dit is een uitvoerbaar kandidaatprofiel voor de eerste gecontroleerde proef, **geen verklaring dat de accounts al ingesteld zijn**. Groq documenteert voor GPT-OSS 20B en 120B een Free Plan met 30 RPM, 1.000 RPD, 8.000 TPM en 200.000 TPD per model; controleer de werkelijke account-/organisatielimieten voordat de configuratie wordt geactiveerd. Tavily publiceert 1.000 gratis credits per maand, Basic Search kost één credit. De gratis Researcher-limiet is 100 RPM. De onderstaande lokale proefmaxima zijn opzettelijk veel lager en gelden gedeeld per provider; het maandmaximum voor Groq is een extra lokale grens, geen beweerd providerquotum.
+
+Bronnen gecontroleerd op 3 december 2026:
+- https://console.groq.com/docs/rate-limits
+- https://console.groq.com/docs/billing-faqs
+- https://console.groq.com/docs/legal/services-agreement
+- https://console.groq.com/docs/model/openai/gpt-oss-20b
+- https://console.groq.com/docs/model/openai/gpt-oss-120b
+- https://docs.tavily.com/documentation/api-credits
+- https://docs.tavily.com/documentation/rate-limits
+- https://docs.tavily.com/documentation/api-reference/endpoint/search
+
+### Account- en serverconfiguratie
+
+1. Controleer in Groq Console (https://console.groq.com/keys) dat het account op Free blijft, beide model-ID's werkelijk beschikbaar zijn, de gebruikslimieten minstens de hieronder gekozen maxima toelaten en betaalde verwerking niet is ingeschakeld. Groq uitsluitend door volwassenen gebruiken voor openbare boekinformatie in het beheer; geen leerlingverkeer. Controleer de model- en providerrechten voor deze concrete toepassing.
+2. Controleer bij https://app.tavily.com/ dat Researcher/Free actief is, betaalde aanvulling uitstaat en het resterende gratis saldo de proef dekt. Gebruik één API-key per gekozen provider; geen sleutels bijmaken om limieten te omzeilen.
+3. Bewaar sleutels alleen in de private omgevingsvariabelen van de bestaande Sliplane-service: BOEKENBAAI_GROQ_API_KEY en BOEKENBAAI_TAVILY_API_KEY. Geen sleutels in GitHub, screenshots, rapporten of chat. Gebruik vaste niet-geheime quotaAccount-labels voor dezelfde werkelijke accounts. Verander deze labels niet om een limiet te resetten.
+4. De onderstaande JSON is een **uitgeschakeld voorbeeld** voor BOEKENBAAI_AI_RESEARCH_CONFIG. Stel enabled en freeOnlyVerified pas op true na controle van de werkelijke gratis accountinstellingen. Houd de master switch BOEKENBAAI_AI_RESEARCH_ENABLED=false zolang CI, review, accountcontrole en gecontroleerde deployment niet afgerond zijn. De vier automatische flags BOEKENBAAI_AI_AUTO_KNOWLEDGE, BOEKENBAAI_AI_AUTO_EDITION, BOEKENBAAI_AI_AUTO_COVER en BOEKENBAAI_AI_AUTO_COVER_UPGRADE blijven false tijdens de eerste proef.
+
+```json
+{
+  "analysisInputBytes": 3800,
+  "ai": [
+    {
+      "id": "groq",
+      "enabled": false,
+      "freeOnlyVerified": false,
+      "quotaAccount": "boekenbaai-groq-account",
+      "models": [
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b"
+      ],
+      "limits": {
+        "requestsPerMinute": 1,
+        "requestsPerDay": 12,
+        "requestsPerMonth": 48,
+        "tokensPerMinute": 8000,
+        "tokensPerDay": 96000,
+        "tokensPerMonth": 384000
+      }
+    }
+  ],
+  "search": [
+    {
+      "id": "tavily",
+      "enabled": false,
+      "freeOnlyVerified": false,
+      "quotaAccount": "boekenbaai-tavily-account",
+      "maxUnitsPerCall": 1,
+      "limits": {
+        "requestsPerMinute": 4,
+        "requestsPerDay": 20,
+        "requestsPerMonth": 100,
+        "tokensPerMinute": 4,
+        "tokensPerDay": 20,
+        "tokensPerMonth": 100
+      }
+    }
+  ]
+}
+```
+
+Dit is alleen een profiel voor de eerste proef. Een afzonderlijke betaalde fallback, extra modelaccount of automatisch opgewaardeerd tegoed is niet toegestaan. Geen nieuwe reserveringen wanneer een provider geen geverifieerde gratis verwerking kan garanderen. Cloudflare Workers AI blijft kandidaat (https://developers.cloudflare.com/workers-ai/platform/pricing/); eerst modelafhankelijke neuronberekening en accountinstellingen verifiëren. Gemini blijft kandidaat, niet automatisch geactiveerd: https://ai.google.dev/gemini-api/terms en https://ai.google.dev/gemini-api/docs/pricing; de voorwaarden voor leeftijd, Europese gebruikers en gescheiden beheer moeten op de daadwerkelijke toepassing worden beoordeeld. Een betaalmiddel op zich is geen bezwaar; ongecontroleerde betaalde verwerking wel.
+
+### Uitvoering en acceptatie
+
+- Vooraf: bewaar een back-up van de database en controleer exact welke commit is uitgerold. Geen productie- of leerlinggegevens naar de provider. Kies een bestaande editie met voldoende al gecontroleerde openbare ISBN-inhoud. Vergelijk 20B en 120B afzonderlijk op dezelfde volledige corpus-hash. Eén modelverzoek per proef. De gekozen lokale RPM/TPM-grens betekent dat nieuwe verzoeken binnen een nog volle minuut worden geweigerd.
+- Eerste reguliere proef op één editie: maxQueries=2, maxSearchRequests=2, maxPages=4, maxAiRequests=1, maxCoverCandidates=0, maxIsbnLookups=0. Eén analysemogelijkheid en deterministische zoekplanning; geen auto-apply. Controleer vooraf of de editie al bruikbaar bronmateriaal heeft. Test later een ontbrekende editie met expliciet bevestigde extra gratis ISBN-opvragen.
+- Handmatig referentieonderzoek: beoordeel identiteit (titel/auteur/ISBN), feitelijke juistheid, volledigheid van relevante onderwerpen en trefwoorden, Nederlandse formulering, bronbewijs per claim, ongefundeerde claims, en samenhang van beschrijving. Controleer dat een opgeslagen bronfragment werkelijk de voorgestelde claim ondersteunt; aanwezigheid van een letterlijk fragment alleen bewijst de semantische relatie niet. Leg de feitelijke resultaten vast, zonder onnodige reproductie van auteursrechtelijk beschermde teksten.
+- Registreer per run: exacte editie, provider/model, corpus-hash, status, gemelde en gereserveerde tokens, duur, aantal zoek- en AI-verzoeken, bronverwijzingen, aantal correcte/onjuiste/onzekere claims, ontbrekende relevante informatie, verschil in gratis accountverbruik, bevestigde kosten. Een onbereikbaar model, ontbrekende bron of geweigerde reservering geldt niet als geslaagde proef.
+- Eerste kandidaat-edities om in het werkelijke catalogusoverzicht te verifiëren: ISBN 9789048846757 (eerder paginatalconflict) en ISBN 9789044727524 (eerder gevonden balletinformatie). Gebruik geen fictieve productie-edities of leerlinggegevens. Laat de volgende selectie uiteenlopende boektypen, talen en metadata-kwaliteit dekken.
+- Pas nadat de tekstproef correct werkt: beeldprovider afzonderlijk verifiëren, beperkte echte omslagvergelijking, daarna eventueel gecontroleerde automatische toepassing. Geen bulkcollectieverrijking zolang deze proef niet geslaagd is. De offline HTTP-regressie met nagebootste providers vervangt geen echte providerproef.
+
+### Invulstaat resultaten
+
+| Run / ISBN | Model en corpus | Correct / onjuist / onzeker | Ontbrekende gegevens | Verzoeken en tokens | Duur | Accountverbruik / kosten | Besluit |
+|---|---|---|---|---|---|---|---|
+| Nog niet uitgevoerd | | | | | | | |
