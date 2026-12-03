@@ -13,7 +13,12 @@ async function main(){
   assert.equal(readResearchConfig({}).enabled,false);
   const env={BOEKENBAAI_AI_RESEARCH_ENABLED:'true',BOEKENBAAI_AI_RESEARCH_CONFIG:JSON.stringify({ai:[{...ai,apiKey:'ignored'}],search:[search]})};
   assert.equal(readResearchConfig(env).enabled,false);
-  assert.equal(readResearchConfig({...env,BOEKENBAAI_GROQ_API_KEY:'secret',BOEKENBAAI_TAVILY_API_KEY:'secret'}).enabled,true);
+  const configuredEnv={...env,BOEKENBAAI_GROQ_API_KEY:'secret',BOEKENBAAI_TAVILY_API_KEY:'secret'};
+  assert.equal(readResearchConfig(configuredEnv).enabled,true);
+  assert.equal(readResearchConfig(configuredEnv).analysisInputBytes,24000);
+  const configJson=JSON.parse(env.BOEKENBAAI_AI_RESEARCH_CONFIG);
+  assert.equal(readResearchConfig({...configuredEnv,BOEKENBAAI_AI_RESEARCH_CONFIG:JSON.stringify({...configJson,analysisInputBytes:3800})}).analysisInputBytes,3800);
+  assert.equal(readResearchConfig({...configuredEnv,BOEKENBAAI_AI_RESEARCH_CONFIG:JSON.stringify({...configJson,analysisInputBytes:999999})}).enabled,false);
   let db=database();const calls=[];
   const service=createResearchService({settings,loadDb:()=>db,commit:async fn=>fn(db),now:()=>now,autoSchedule:false,
     fetchImpl:async(url,options)=>{
