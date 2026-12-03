@@ -2,7 +2,8 @@
 
 // Optional free Dutch ISBN enrichment. The service requires a real contact
 // address for repeated automated requests. Never use it without that setting.
-const {normalizeIsbn, isValidIsbn, toIsbn13, getEquivalentIsbns} = require('./isbn-lookup-core-impl');
+const {normalizeIsbn, isValidIsbn, toIsbn13, getEquivalentIsbns, normalizeLanguage} = require('./isbn-lookup-core-impl');
+const {createHash}=require('node:crypto');
 const {nearlySameBookText,sameBookTitle}=require('./book-import-autonomy');
 
 const normalizeText = value => String(value || '').normalize('NFKC').trim()
@@ -17,6 +18,34 @@ const isbnOf = book => {
   return '';
 };
 const workKey = book => JSON.stringify([isbnOf(book), normalizeText(book?.title), normalizeText(book?.author)]);
+// Read the shared exact-edition research ledger without depending on the
+// research service (the service itself uses the existing free providers).
+// This prevents a legacy write path from bypassing a newer source conflict.
+const RESEARCH_EDITION_FIELDS=['pageCount','publisher','publishedYear','language'];
+function researchEditionEvidence(db,book,field){
+  if(!isbnOf(book)||!RESEARCH_EDITION_FIELDS.includes(field))return null;
+  const identity=workKey(book),key=createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+  const entry=db?.aiBookResearch?.editions?.[key];
+  if(entry?.identity!==identity)return null;
+  const f=entry.fields?.[field];
+  return f&&Array.isArray(f.values)?f:null;
+}
+function researchEditionValueKey(field,value){
+  if(value===null||value===undefined||value==='')return null;
+  if(field==='pageCount'||field==='publishedYear'){
+    const n=Number(value);return Number.isSafeInteger(n)&&n>0?String(n):null;
+  }
+  if(field==='language')return normalizeLanguage(value)||null;
+  return normalizeText(value)||null;
+}
+function researchEditionDisagreement(db,book,field,candidate){
+  const evidence=researchEditionEvidence(db,book,field);
+  if(!evidence)return false;
+  const keys=new Set(evidence.values.map(v=>researchEditionValueKey(field,v.value)).filter(Boolean));
+  if(evidence.conflict===true||keys.size>1)return true;
+  const value=researchEditionValueKey(field,candidate);
+  return Boolean(value&&keys.size&&!keys.has(value));
+}
 const isMissing = book => !String(book?.publisher || '').trim()
   || !Number.isInteger(Number(book?.publishedYear)) || Number(book?.publishedYear) < 1
   || !String(book?.description || '').trim()
@@ -137,6 +166,7 @@ function applyResult(db, candidate, metadata, now = new Date().toISOString(), st
     if (status === 'found' && usableFor(book, metadata)) {
       const update = (field, value) => {
         if (book.importProvenance?.fieldSources?.[field]?.sourceType === 'manual') return;
+        if(researchEditionDisagreement(db,book,field,value))return;
         if (value === null || value === undefined || value === '') return;
         if (book[field] !== undefined && book[field] !== null && book[field] !== '') return;
         book[field] = value;
@@ -225,5 +255,5 @@ async function fetchEasyCb(isbn, {fetchImpl = global.fetch, contact, timeoutMs =
     clearTimeout(timer);
   }
 }
-module.exports={validContact,isbnOf,workKey,isMissing,parseEasyCb,titleAgrees,usableFor,
+module.exports={researchEditionEvidence,researchEditionDisagreement,RESEARCH_EDITION_FIELDS,validContact,isbnOf,workKey,isMissing,parseEasyCb,titleAgrees,usableFor,
   nextCandidate,applyResult,fetchEasyCb};

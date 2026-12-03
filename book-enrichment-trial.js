@@ -1,5 +1,5 @@
 'use strict';
-const {isbnOf,workKey,usableFor}=require('./book-free-metadata');
+const {isbnOf,workKey,usableFor,researchEditionDisagreement}=require('./book-free-metadata');
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {createHash}=require('node:crypto');
 
@@ -88,7 +88,7 @@ function proposedChanges(book,check,failedCovers=new Set(),source=SOURCE){
 }
 function trialView(db,book,failedCovers=new Set()){
   const check=getCheck(db,book);
-  const changes=proposedChanges(book,check,failedCovers);
+  const changes=proposedChanges(book,check,failedCovers).filter(change=>!researchEditionDisagreement(db,book,change.field,change.after));
   const snapshot={bookId:book.id,identity:keyOf(book),checkedAt:check?.checkedAt||null,changes};
   const revision=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
   return {...snapshot,revision,title:book.title,author:book.author,isbn:isbnOf(book),
@@ -129,7 +129,7 @@ function catalogue(db){
     const book=copies[0],check=getCheck(db,book);
     return {id:book.id,title:book.title,author:book.author,isbn:isbnOf(book),
       copies:copies.length,status:check?.status||'not_checked',checkedAt:check?.checkedAt||null,
-      pendingCopies:copies.filter(b=>proposedChanges(b,check).length).length};
+      pendingCopies:copies.filter(b=>proposedChanges(b,check).some(change=>!researchEditionDisagreement(db,b,change.field,change.after))).length};
   }).sort((a,b)=>a.title.localeCompare(b.title,'nl'));
 }
 function editionViews(db,book,failedCovers=new Set()){
