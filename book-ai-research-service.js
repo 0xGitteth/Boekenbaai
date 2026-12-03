@@ -301,11 +301,16 @@ function recordCheckpoint(db,claim,checkpoint,now){
   job.leaseUntil=now+LEASE_MS;
   return true;
 }
-function reserveIsbnLookup(db,claim,source,now){
+function isbnJobWithAllowance(db,claim,now){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
-  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!DIRECT_FREE_SOURCES.includes(source)
-    ||!Number.isSafeInteger(job.limits.maxIsbnLookups)||!Number.isSafeInteger(job.used.isbn)
-    ||job.used.isbn>=job.limits.maxIsbnLookups||!Array.isArray(job.isbnAttempts)||job.isbnAttempts.some(x=>x.source===source))return false;
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now
+    ||!Number.isSafeInteger(job.limits.maxIsbnLookups)||!Number.isSafeInteger(job.used?.isbn)||job.used.isbn<0
+    ||job.used.isbn>=job.limits.maxIsbnLookups||!Array.isArray(job.isbnAttempts))return null;
+  return job;
+}
+function reserveIsbnLookup(db,claim,source,now){
+  const job=isbnJobWithAllowance(db,claim,now);
+  if(!job||!DIRECT_FREE_SOURCES.includes(source)||job.isbnAttempts.some(x=>x.source===source))return false;
   const book=getLiveBook(db,job);
   if(!book||!shouldProbe(db,book,false,source))return false;
   job.used.isbn++;job.isbnAttempts.push({source,status:'started',at:now});job.leaseUntil=now+LEASE_MS;
@@ -510,7 +515,11 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         const available=new Set(isbnSources.list().filter(x=>x.enabled).map(x=>x.id));
         for(const source of DIRECT_FREE_SOURCES){
           if(stopped||paused())break;
-          if(!available.has(source)||!shouldProbe(loadDb(),claim.book,false,source))continue;
+          // Read the durable counter before claiming the shared source gate:
+          // finish() cannot refund a gate claim that never made an ISBN request.
+          const db=loadDb(),live=isbnJobWithAllowance(db,claim.job,now());
+          if(!live||!getLiveBook(db,live))break;
+          if(!available.has(source)||live.isbnAttempts.some(x=>x.source===source)||!shouldProbe(db,claim.book,false,source))continue;
           const permit=isbnGate.claim(source);if(!permit.ok)continue;
           let result={status:'error',metadata:null};
           try{
