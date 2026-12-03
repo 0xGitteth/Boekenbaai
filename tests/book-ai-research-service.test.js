@@ -360,7 +360,16 @@ async function main(){
   assert.equal((await upgradeService.rollbackCover(undoInput,actor)).status,'stale_cover');
   upgradeBook.importProvenance=provenance;
   const offlineRollback=createResearchService({settings:{enabled:false},loadDb:()=>upgradeDb,commit:async fn=>fn(upgradeDb),now:()=>now,autoSchedule:false,hasCoverAsset:url=>url===currentLocal});
+  // A genuinely active lease blocks rollback; after expiry the same action
+  // must recover locally even when all external providers are disabled.
+  const crashedJob={...structuredClone(upgradeDb.aiBookResearch.jobs.at(-1)),id:'crashed-cover-job',state:'running',lease:'old-lease',leaseUntil:now+1};
+  upgradeDb.aiBookResearch.jobs.push(crashedJob);
+  assert.equal((await offlineRollback.rollbackCover(undoInput,actor)).status,'busy');
+  crashedJob.leaseUntil=now;
+  assert.equal(offlineRollback.status().jobs.find(x=>x.id===crashedJob.id).state,'interrupted');
   assert.equal((await offlineRollback.rollbackCover(undoInput,actor)).ok,true);
+  assert.equal(crashedJob.state,'interrupted');
+  assert.equal(crashedJob.lease,undefined);
   assert.equal(upgradeBook.localCoverUrl,currentLocal);
   assert.equal(upgradeBook.coverUrl,'https://example.org/current.png');
   assert.equal(protectedCover(upgradeBook),true);
@@ -513,6 +522,24 @@ async function main(){
   await benchService.runOnce();
   assert.equal(benchCalls.length,1);assert.equal(benchService.status().jobs[0].error,'benchmark_evidence_changed');
   assert.equal(benchService.status().jobs[0].used.ai,0);
+  // Retention pressure must never turn a previously researched edition
+  // back into a collection candidate just because benchmarks are run.
+  const benchTemplate=structuredClone(benchDb.aiBookResearch.jobs[0]);
+  const normalHistory={...structuredClone(benchTemplate),id:'regular-history',state:'complete'};
+  delete normalHistory.benchmark;
+  benchDb.aiBookResearch.jobs=[normalHistory,...Array.from({length:599},(_,i)=>({...structuredClone(benchTemplate),id:'old-bench-'+i,state:'complete'}))];
+  assert.equal(benchService.previewBatch({maxBooks:1,limits:body.limits},actor).books.length,0);
+  assert.equal((await benchService.start(benchInput,actor)).ok,true);
+  assert.equal(benchDb.aiBookResearch.jobs.length,600);
+  assert.equal(benchDb.aiBookResearch.jobs.some(j=>j.id==='regular-history'),true);
+  assert.equal(benchDb.aiBookResearch.jobs.some(j=>j.id==='old-bench-0'),false);
+  assert.equal(benchService.previewBatch({maxBooks:1,limits:body.limits},actor).books.length,0);
+  // When the entire bounded history consists of regular research, a
+  // benchmark is rejected rather than removing any of those results.
+  benchDb.aiBookResearch.jobs=Array.from({length:600},(_,i)=>({...structuredClone(normalHistory),id:'regular-'+i}));
+  assert.equal((await benchService.start(benchInput,actor)).status,'review_limit');
+  assert.equal(benchDb.aiBookResearch.jobs.length,600);
+  assert.ok(benchDb.aiBookResearch.jobs.every(j=>!j.benchmark));
   const batchDb=database();
   batchDb.books.push({...structuredClone(book),id:'book2',title:'Ander boek',metadataIsbn:'9789048863228'}, {...structuredClone(book),id:'hidden',title:'Verborgen',catalogHidden:true});
   const {collectionPlan,enqueueCollection,changeBatch,batchView}=require('../book-ai-research-service');
