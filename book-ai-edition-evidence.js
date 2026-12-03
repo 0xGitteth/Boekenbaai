@@ -118,4 +118,53 @@ function editionView(store,book){
       values:structuredClone(f.values)}];
   });
 }
-module.exports={FIELDS,collectEditionObservations,mergeEditionObservations,existingEditionEvidence,importExistingEditionEvidence,editionView};
+// Only fill genuinely empty fields, from an exact, currently checked
+// bibliographic record from an explicit primary metadata provider. Historical
+// disagreements, manual values (including deliberate blanks), another
+// physical copy's conflicting value, and non-primary web-only proposals block
+// automatic writes. Do not infer independence from multiple retailer pages.
+const AUTO_SOURCES=['boekenbase','bureau_isbn','easycb'];
+function safeEditionChanges(db,store,book){
+  if(!targetFor(book)?.isbn)return [];
+  const identity=workKey(book),copies=(db.books||[]).filter(b=>b.personalLoanOnly!==true&&workKey(b)===identity);
+  return editionView(store,book).flatMap(entry=>{
+    if(entry.status!=='candidate'||entry.values.length!==1)return [];
+    const {field}=entry,raw=book[field],value=entry.values[0].value;
+    if(raw!==undefined&&raw!==null&&raw!==''&&raw!==0)return [];
+    if(book.importProvenance?.fieldSources?.[field]?.sourceType==='manual')return [];
+    if(copies.some(copy=>{
+      const v=validValue(field,copy[field]);
+      return (v!==null&&key(v)!==key(value))||
+        (copy.importProvenance?.fieldSources?.[field]?.sourceType==='manual'&&v===null);
+    }))return [];
+    const providers=AUTO_SOURCES.filter(provider=>{
+      const check=getCheck(db,book,provider),m=check?.metadata;
+      return check?.status==='found'&&Boolean(m?.author)&&usableFor(book,m)
+        &&equivalentAuthorName(m.author,book.author)&&validValue(field,m[field])!==null
+        &&key(validValue(field,m[field]))===key(value);
+    });
+    if(!providers.length)return [];
+    return [{field,before:raw??null,after:value,providers}];
+  });
+}
+function applySafeEditionChanges(db,store,book,now){
+  // Reimport the latest source evidence under the same database lock as
+  // application so a newly observed disagreement cannot be skipped.
+  importExistingEditionEvidence(db,store,book,now);
+  const changes=safeEditionChanges(db,store,book);
+  if(!changes.length)return [];
+  const audit=store.autoEditionAudit??=[];
+  if(!Array.isArray(audit)||audit.length>=10000)return [];
+  if(audit.length+changes.length>10000)return [];
+  for(const change of changes){
+    const previous=book.importProvenance?.fieldSources?.[change.field]||null;
+    book[change.field]=change.after;
+    book.importProvenance??={};
+    book.importProvenance.fieldSources??={};
+    book.importProvenance.fieldSources[change.field]={sourceType:'metadata',sourceDetail:change.providers[0]};
+    audit.push({bookId:book.id,identity:workKey(book),field:change.field,before:change.before,after:change.after,
+      previousProvenance:previous,providers:change.providers,appliedAt:now});
+  }
+  return changes;
+}
+module.exports={safeEditionChanges,applySafeEditionChanges,FIELDS,collectEditionObservations,mergeEditionObservations,existingEditionEvidence,importExistingEditionEvidence,editionView};

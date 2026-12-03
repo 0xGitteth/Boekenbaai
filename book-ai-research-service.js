@@ -4,7 +4,7 @@ const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
 const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
-const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView}=require('./book-ai-edition-evidence');
+const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
 const MAX_JOBS=30,LEASE_MS=10*60*1000;
@@ -29,7 +29,7 @@ function readResearchConfig(env=process.env){
   };
   const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
   return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,
-    error:null};
+    autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',error:null};
 }
 function activeAdmin(db,id){
   return typeof id==='string'&&Boolean((db.users||[]).find(u=>u.id===id&&u.role==='admin'
@@ -212,7 +212,7 @@ function finishCoverVision(db,claim,id,contentHash,result,now){
   const book=getLiveBook(db,job);
   return Boolean(book&&recordVision(s,book,id,contentHash,result,now));
 }
-function finishJob(db,claim,result,now){
+function finishJob(db,claim,result,now,{autoEdition=false}={}){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return {ok:false,status:'stale_job'};
   delete job.lease;delete job.leaseUntil;job.finishedAt=now;
@@ -224,6 +224,13 @@ function finishJob(db,claim,result,now){
   // search payload, prompt, source body, provider key or learner data.
   job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
     sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims};
+  // The opt-in is server-side only. Preserve the reviewed revision after our
+  // own safe metadata writes so unrelated content proposals remain usable.
+  if(autoEdition&&result.ok){
+    const book=getLiveBook(db,job);
+    job.result.autoEdition=applySafeEditionChanges(db,store(db),book,now);
+    job.revision=bookRevision(book);
+  }
   job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
   if(!result.ok)job.error=result.status||'research_error';
   return {ok:true,state:job.state};
@@ -324,7 +331,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
           if(vision.ok&&!await commit(db=>finishCoverVision(db,claim.job,candidate.id,assessment.contentHash,vision,now())))break;
         }
       }
-      return await commit(db=>finishJob(db,claim.job,result,now()));
+      return await commit(db=>finishJob(db,claim.job,result,now(),{autoEdition:settings.autoEdition===true}));
     }catch{
       if(claim){try{await commit(db=>finishJob(db,claim.job,null,now()));}catch{}}
       else{
