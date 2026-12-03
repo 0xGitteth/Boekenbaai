@@ -3,7 +3,8 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
+const {collectEditionObservations,mergeEditionObservations,editionView}=require('./book-ai-edition-evidence');
 const MAX_JOBS=30,LEASE_MS=10*60*1000;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
@@ -58,13 +59,13 @@ function limitsFor(input){
   }
   return out;
 }
-function publicJob(job,now){
+function publicJob(job,now,edition=[]){
   const expired=job.state==='running'&&job.leaseUntil<=now;
   const result=job.result||null;
   return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
     state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
     limits:job.limits,used:job.used,createdAt:job.createdAt,finishedAt:job.finishedAt||null,
-    result,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
+    result,checkpoint:job.checkpoint||null,edition,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
 }
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
 function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
@@ -110,6 +111,25 @@ function reserveForJob(db,claim,kind,purpose,now,run){
   const permit=run();
   if(permit?.ok){job.used[kind]++;job.leaseUntil=now+LEASE_MS;}
   return permit;
+}
+function recordCheckpoint(db,claim,checkpoint,now){
+  const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return false;
+  const book=getLiveBook(db,job);
+  if(!book||!['search_started','search_finished','analysis_ready'].includes(checkpoint?.phase))return false;
+  const target=targetFor(book);
+  const urls=[...new Set((Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
+    .filter(p=>pageMatchesTarget(target,p)).map(p=>sourceReference(p.sourceUrl)).filter(Boolean))];
+  const intents=(Array.isArray(checkpoint.intents)?checkpoint.intents:[]).filter(x=>typeof x==='string'&&/^[a-z]{1,30}$/.test(x)).slice(0,8);
+  const pageAttempts=checkpoint.pageAttempts;
+  if(!Number.isSafeInteger(pageAttempts)||pageAttempts<0||pageAttempts>job.limits.maxPages)return false;
+  // Never persist raw snippets, research text or prompts. Retain the verified
+  // URLs, completed/started intent progress and exact edition observations.
+  mergeEditionObservations(s,book,collectEditionObservations(book,checkpoint.pages),now);
+  job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pageAttempts,
+    completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};
+  job.leaseUntil=now+LEASE_MS;
+  return true;
 }
 function finishJob(db,claim,result,now){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
@@ -166,7 +186,10 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     return {enabled,configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
-      books,jobs:(s?.jobs||[]).slice().reverse().map(j=>publicJob(j,now()))};
+      books,jobs:(s?.jobs||[]).slice().reverse().map(j=>{
+        const live=(db.books||[]).find(b=>b.id===j.bookId&&workKey(b)===j.identity);
+        return publicJob(j,now(),editionView(s,live));
+      })};
   }
   async function start(input,actorId){
     if(!enabled)return {ok:false,status:'not_configured'};
@@ -193,7 +216,8 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       const coordinator=createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
-        maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages});
+        maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
+        onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});
       return await commit(db=>finishJob(db,claim.job,result,now()));
     }catch{
       if(claim){try{await commit(db=>finishJob(db,claim.job,null,now()));}catch{}}
@@ -213,5 +237,5 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   }
   return {status,start,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
-module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,finishJob,
+module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,recordCheckpoint,finishJob,
   approve,approvedKnowledge,createResearchService};

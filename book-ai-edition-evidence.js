@@ -1,0 +1,80 @@
+'use strict';
+// Exact-edition observations are independent of generative AI. Keep conflict
+// history even when an older research job disappears from the recent-job list.
+const {createHash}=require('node:crypto');
+const {workKey}=require('./book-free-metadata');
+const {normalizeLanguage}=require('./isbn-lookup-core-impl');
+const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
+const FIELDS=['pageCount','publisher','publishedYear','language'];
+const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+const key=x=>typeof x==='string'?x.normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('nl-NL'):String(x);
+function validValue(field,value){
+  if(field==='pageCount'||field==='publishedYear'){
+    if(typeof value!=='number'&&typeof value!=='string')return null;
+    if(typeof value==='string'&&!/^\d+$/.test(value.trim()))return null;
+    const n=Number(value);
+    if(!Number.isSafeInteger(n))return null;
+    return field==='pageCount'?(n>0&&n<20000?n:null):(n>=1000&&n<=new Date().getUTCFullYear()+2?n:null);
+  }
+  if(typeof value!=='string'||!value.trim()||value.length>250||/[\u0000-\u001f\u007f]/.test(value))return null;
+  if(field==='language')return normalizeLanguage(value)||null;
+  return value.trim().replace(/\s+/g,' ');
+}
+function collectEditionObservations(book,pages){
+  const target=targetFor(book),out=[];
+  if(!target?.isbn)return out;
+  for(const page of (Array.isArray(pages)?pages:[]).slice(0,12)){
+    if(!pageMatchesTarget(target,page)||page.confidence!=='isbn'||page.sourceKind==='analysis')continue;
+    const url=sourceReference(page.sourceUrl);
+    if(!url)continue;
+    for(const field of FIELDS){
+      const value=validValue(field,page[field]);
+      if(value!==null)out.push({field,value,url});
+    }
+  }
+  return out;
+}
+function mergeEditionObservations(store,book,observations,now){
+  if(!Array.isArray(observations)||!observations.length)return;
+  const identity=workKey(book),id=digest(identity);
+  const editions=store.editions??={};
+  if(!editions||typeof editions!=='object'||Array.isArray(editions))throw Error('invalid_edition_store');
+  const entry=editions[id]||{identity,fields:{}};
+  if(entry.identity!==identity||!entry.fields||typeof entry.fields!=='object'||Array.isArray(entry.fields))throw Error('invalid_edition_store');
+  for(const observation of observations){
+    const {field}=observation;
+    if(!FIELDS.includes(field))continue;
+    const value=validValue(field,observation.value),url=sourceReference(observation.url);
+    if(value===null||!url)continue;
+    const f=entry.fields[field]||{conflict:false,values:[]};
+    if(!Array.isArray(f.values))throw Error('invalid_edition_store');
+    let existing=f.values.find(x=>key(x.value)===key(value));
+    if(!existing){
+      if(f.values.length)f.conflict=true;
+      // Preserve the fact of disagreement even when the evidence cap is hit.
+      if(f.values.length>=12){entry.fields[field]=f;continue;}
+      existing={value,sources:[]};f.values.push(existing);
+    }
+    const source=existing.sources.find(x=>x.url===url);
+    if(source)source.lastSeen=now;
+    else if(existing.sources.length<12)existing.sources.push({url,firstSeen:now,lastSeen:now});
+    entry.fields[field]=f;
+  }
+  editions[id]=entry;
+}
+function editionView(store,book){
+  if(!book)return [];
+  const identity=workKey(book),entry=store?.editions?.[digest(identity)];
+  if(entry?.identity!==identity)return [];
+  return FIELDS.flatMap(field=>{
+    const f=entry.fields?.[field];
+    if(!f?.values?.length)return [];
+    const current=validValue(field,book[field]);
+    const manual=book.importProvenance?.fieldSources?.[field]?.sourceType==='manual';
+    const conflict=f.conflict||f.values.length>1;
+    const differs=current!==null&&f.values.some(x=>key(x.value)!==key(current));
+    return [{field,current,manual,status:conflict?'source_conflict':differs?'catalogue_conflict':manual?'protected':current!==null?'known':'candidate',
+      values:structuredClone(f.values)}];
+  });
+}
+module.exports={FIELDS,collectEditionObservations,mergeEditionObservations,editionView};

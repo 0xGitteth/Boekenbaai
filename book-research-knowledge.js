@@ -122,32 +122,37 @@ function targetFor(book){
   // No barcode, copy ID, location, user, loans, personal notes or raw book object.
   return {title:book.title.trim().slice(0,300),author:book.author.trim().slice(0,200),isbn:isbnOf(book)||''};
 }
+function sourceReference(value){
+  if(typeof value!=='string')return null;
+  try{
+    const url=new URL(value);
+    if(url.protocol!=='https:'||url.username||url.password||url.href.length>2048)return null;
+    if([...url.searchParams].some(([key,value])=>
+      /(?:^|[_-])(?:token|secret|password|session|signature|credential|auth|api[_-]?key)(?:$|[_-])/i.test(key)
+      ||/^(?:accessToken|sessionId|apiKey|sig|key|jwt|code|authorization)$/i.test(key)
+      ||value.length>512||/[\u0000-\u001f\u007f]/.test(value)))return null;
+    url.hash='';
+    return url.href;
+  }catch{return null;}
+}
+function pageMatchesTarget(target,page){
+  return Boolean(target&&page&&['isbn','title_author'].includes(page.confidence)
+    &&(!page.isbn||page.isbn===target.isbn)
+    &&(page.confidence!=='isbn'||Boolean(target.isbn&&page.isbn===target.isbn))
+    &&norm(page.title)===norm(target.title)&&norm(page.author)===norm(target.author));
+}
 function prepareEvidence(book,pages){
   const target=targetFor(book);if(!target)return [];
   // Input pages must come from the server's guarded identity-verifying
   // original-page parser. This does not turn search snippets into evidence.
   const result=[],seen=new Set(),seenContent=new Set();let remainingBytes=22000;
   for(const page of (Array.isArray(pages)?pages:[]).slice(0,12)){
-    if(!page||!['isbn','title_author'].includes(page.confidence))continue;
-    let url;
-    try{
-      url=new URL(page.sourceUrl);
-      if(url.protocol!=='https:'||url.username||url.password||url.href.length>2048)continue;
-      // Preserve the actual public document identity. Do not silently remove
-      // unknown query parameters, which can select a different book/edition.
-      // Reject credential-bearing URLs rather than rewriting the reference.
-      if([...url.searchParams].some(([key,value])=>
-        /(?:^|[_-])(?:token|secret|password|session|signature|credential|auth|api[_-]?key)(?:$|[_-])/i.test(key)
-        ||/^(?:accessToken|sessionId|apiKey|sig|key|jwt|code|authorization)$/i.test(key)
-        ||value.length>512||/[\u0000-\u001f\u007f]/.test(value)))continue;
-      url.hash='';
-    }catch{continue;}
+    if(!pageMatchesTarget(target,page))continue;
+    const reference=sourceReference(page.sourceUrl);
+    if(!reference)continue;
+    const url=new URL(reference);
     if(seen.has(url.href))continue;
-    // Do not accept another explicit ISBN as evidence in this first edition-
-    // scoped implementation. Work-level sharing requires separate review.
-    if(page.isbn&&page.isbn!==target.isbn)continue;
-    if(page.confidence==='isbn'&&(!target.isbn||page.isbn!==target.isbn))continue;
-    if(norm(page.title)!==norm(target.title)||norm(page.author)!==norm(target.author))continue;
+    // Another explicit ISBN is not evidence for this edition.
     const rawTerms=Object.values(page.sourceTerms||{}).flatMap(x=>Array.isArray(x)?x:[x]).filter(x=>typeof x==='string').slice(0,60).map(x=>x.slice(0,150));
     const text=[typeof page.description==='string'?page.description.slice(0,2500):'',
       ...(Array.isArray(page.tags)?page.tags.filter(x=>typeof x==='string').slice(0,16).map(x=>x.slice(0,70)):[]),...rawTerms,
@@ -198,4 +203,4 @@ async function analyzeBook({book,pages,coordinator}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook};
+module.exports={conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};

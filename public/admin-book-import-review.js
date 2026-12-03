@@ -245,6 +245,23 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           make('p','hint','Zoekverzoeken: '+(job.used?.search||0)+' / '+job.limits.maxSearchRequests+
             ' · AI-verzoeken: '+(job.used?.ai||0)+' / '+job.limits.maxAiRequests));
         if(job.result)item.append(make('p','hint',(job.result.sourceCount||0)+' bruikbare inhoudelijke bronnen.'));
+        if(job.checkpoint)item.append(make('p','hint','Bronpogingen: '+job.checkpoint.pageAttempts+' / '+job.limits.maxPages+' · Zoekrichtingen gestart: '+job.checkpoint.intents.length));
+        const editionLabels={pageCount:'Paginatal',publisher:'Uitgever',publishedYear:'Uitgavejaar',language:'Taal'};
+        const editionStates={source_conflict:'Tegenstrijdige bronnen',catalogue_conflict:'Afwijking van bestaande gegevens',protected:'Handmatig beschermd',known:'Komt overeen',candidate:'Nieuwe gecontroleerde aanvulling'};
+        for(const entry of job.edition||[]){
+          const detail=make('div','bb-review__brave-items');
+          detail.append(make('h6','',editionLabels[entry.field]||entry.field),make('p','hint',editionStates[entry.status]||entry.status));
+          if(entry.current!==null)detail.append(make('p','hint','Huidige waarde: '+entry.current));
+          for(const value of entry.values||[]){
+            const line=make('p','hint',String(value.value)+' · ');
+            for(const source of value.sources||[]){
+              const link=sourceLink({sourceUrl:source.url});
+              if(link)line.append(link,document.createTextNode(' '));
+            }
+            detail.append(line);
+          }
+          item.append(detail);
+        }
         const checks=[];
         for(const claim of job.result?.claims||[]){
           const row=make('div','bb-review__brave-items');
