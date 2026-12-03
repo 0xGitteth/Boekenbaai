@@ -114,12 +114,12 @@ async function fetchBrave(step,target,{apiKey,fetchImpl=globalThis.fetch,timeout
     if(raw.length>350000)return {error:'too_large',providerRemaining};
     const data=JSON.parse(raw);
     if(image){
-      return {providerRemaining,images:(Array.isArray(data.results)?data.results:[]).slice(0,8)
+      return {providerRemaining,httpStatus:response.status,images:(Array.isArray(data.results)?data.results:[]).slice(0,8)
         .map(x=>({title:cleaned(x.title,240),pageUrl:String(x.url||'').slice(0,1500),
           imageUrl:String(x.properties?.url||'').slice(0,1500),
           width:Number(x.properties?.width||0),height:Number(x.properties?.height||0)}))};
     }
-    return {providerRemaining,pages:(Array.isArray(data.web?.results)?data.web.results:[])
+    return {providerRemaining,httpStatus:response.status,pages:(Array.isArray(data.web?.results)?data.web.results:[])
       .slice(0,8).map(x=>({title:cleaned(x.title,250),url:String(x.url||'').slice(0,1600),
         bookHints:searchBookHints(x),
         snippets:[...new Set([x.description,...(Array.isArray(x.extra_snippets)?x.extra_snippets.slice(0,5):[])]

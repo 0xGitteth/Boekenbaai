@@ -27,7 +27,8 @@ const {keyOf:trialIdentity,recordCheck:recordTrialCheck,shouldProbe:shouldTrialP
   catalogue:trialCatalogue}=require('./book-enrichment-trial');
 
 const { addJob, currentUsage, reconcileLegacyBudget, getJobPlan, approveJob } = require('./book-brave-core');
-const {selectTrialBooks,preview:braveTrialPreview,applyPreview:applyBraveTrial,pendingTrialReview,dismissTrial}=require('./book-brave-trial');
+const {selectTrialBooks,preview:braveTrialPreview,applyPreview:applyBraveTrial,pendingTrialReview,dismissTrial,canVerifyTrialSource,addTrialSource}=require('./book-brave-trial');
+const {discoverPages:discoverBraveSource}=require('./book-brave-fetch');
 const {searchSession:braveSearchSession}=require('./book-brave-search-session');
 const { readBookImportWorkbook, mapImportRow } = require('./book-import-workbook');
 const {buildWorkbook,librarySheets,stageSheets}=require('./book-import-export');
@@ -5821,7 +5822,7 @@ async function handleApi(req, res, requestUrl) {
       }
       return sendJson(res,201,outcome);
     }
-    const braveTrialPath=requestUrl.pathname.match(/^\/api\/admin\/book-enrichment\/brave\/([a-f0-9-]+)\/(trial-preview|trial-apply|trial-dismiss)$/);
+    const braveTrialPath=requestUrl.pathname.match(/^\/api\/admin\/book-enrichment\/brave\/([a-f0-9-]+)\/(trial-preview|trial-apply|trial-dismiss|trial-source)$/);
     if(braveTrialPath&&['GET','POST'].includes(req.method)){
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
       if(braveTrialPath[2]==='trial-preview'&&req.method==='GET'){
@@ -5846,6 +5847,31 @@ async function handleApi(req, res, requestUrl) {
         braveSearchSession.clear(braveTrialPath[1]);
         return sendJson(res,200,outcome);
       }
+      // Verify an independently found source without calling Brave or
+      // changing the request ledger. Recheck identity and job state under
+      // the write lock after the bounded, SSRF-safe source fetch.
+      if(braveTrialPath[2]==='trial-source'&&req.method==='POST'){
+        const body=await parseBody(req,4096);
+        if(body?.confirm!==true||typeof body.bookId!=='string'||typeof body.url!=='string'||body.url.length>1600||typeof body.revision!=='string')
+          return sendJson(res,400,{message:'Bevestig de oorspronkelijke bron voor dit boek.'});
+        const snapshot=loadDb(),job=snapshot.braveEnrichmentJobs?.find(j=>j.id===braveTrialPath[1]&&j.source==='trial');
+        const book=snapshot.books.find(b=>b.id===body.bookId);
+        if(collectionPaused()||!canVerifyTrialSource(job)||!book||braveTrialPreview(snapshot,job,book,exhaustedCoverSourceUrls())?.revision!==body.revision)
+          return sendJson(res,409,{message:'Vernieuw de proef voordat je een bron controleert.'});
+        const target={title:book.title,author:book.author,isbn:require('./book-free-metadata').isbnOf(book),publisher:book.publisher||''};
+        const failures=[];
+        const pages=await discoverBraveSource({pages:[{title:target.title,url:body.url}]},target,{maxPages:1,onFailure:(code,detail)=>failures.push({reason:detail.reason,phase:detail.phase,httpStatus:detail.httpStatus})});
+        if(!pages.length)return sendJson(res,422,{message:'Bron niet bereikbaar of boekidentiteit niet bevestigd.',failures});
+        let saved=false;
+        await mutateJsonLockedAsync({lockPath:DATA_PATH,filePath:DATA_PATH,waitMs:5000,read:()=>loadDb(),mutate:db=>{
+          if(collectionPaused()||['running','paused','partial','ready'].includes(db.freeEnrichmentRun?.state))return db;
+          const current=db.braveEnrichmentJobs?.find(j=>j.id===job.id&&j.source==='trial');
+          const copy=db.books.find(b=>b.id===body.bookId);
+          const outcome=addTrialSource(db,current,copy,body.revision,pages,exhaustedCoverSourceUrls());
+          saved=outcome.ok;return db;
+        }});
+        return sendJson(res,saved?200:409,saved?{ok:true,verified:pages.length}:{message:'De proef is gewijzigd. Vernieuw het scherm.'});
+      }
       if(braveTrialPath[2]==='trial-apply'&&req.method==='POST'){
         const body=await parseBody(req,4096);
         if(body?.confirm!==true||typeof body.bookId!=='string'||typeof body.revision!=='string')
@@ -5855,7 +5881,7 @@ async function handleApi(req, res, requestUrl) {
           if(collectionPaused()||['running','paused','partial','ready'].includes(db.freeEnrichmentRun?.state))return db;
           const job=db.braveEnrichmentJobs?.find(j=>j.id===braveTrialPath[1]&&j.source==='trial');
           const book=db.books.find(b=>b.id===body.bookId);
-          if(job&&book)outcome=applyBraveTrial(db,job,book,body.revision,exhaustedCoverSourceUrls());
+          if(job&&book)outcome=applyBraveTrial(db,job,book,body.revision,exhaustedCoverSourceUrls(),body.fields===undefined?null:body.fields);
           return db;
         }});
         if(!outcome.ok)return sendJson(res,409,{message:'De proef of boekgegevens zijn gewijzigd. Vernieuw het voorstel.',error:outcome.error});

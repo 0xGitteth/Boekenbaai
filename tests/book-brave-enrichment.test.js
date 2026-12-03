@@ -305,6 +305,9 @@ assert.equal(selectImageResult([{title:'Onbekend boek',
   imageUrl:'https://files.uitgeverijvoorbeeld.nl/unknown.jpg',width:300,height:430}],target),'');
 
 async function run(){
+  // Asynchronous workers use the real UTC clock; keep their approvals in
+  // the current month. The fixed-date rollover tests above remain unchanged.
+  const now=new Date(),currentMonth=now.toISOString().slice(0,7);
   let requestCount=0;
   const searchResult=await fetchBrave(0,target,{apiKey:'fixture',fetchImpl:async url=>{
     requestCount++;
@@ -479,7 +482,7 @@ async function run(){
   const db2={books:[book('x')],braveEnrichmentJobs:[],braveUsage:null};
   const j=addJob(db2,['x'],{id:'import1'});
   assert.equal(approveJob(db2,j.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   let calls=0,cover=0;
   const worker=createBraveWorker({
     apiKey:'test-only-key',loadDb:()=>db2,
@@ -511,7 +514,7 @@ async function run(){
     tags:['Avontuur','Geheimen','Vriendschap']}],braveEnrichmentJobs:[]};
   const coverJob=addJob(db3,['y'],{id:'cover-job'});
   assert.equal(approveJob(db3,coverJob.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const steps=[];
   let sourcePageRequests=0;
   const coverWorker=createBraveWorker({
@@ -542,7 +545,7 @@ async function run(){
   const tempDb={books:[book('transient')],braveEnrichmentJobs:[]};
   const transientJob=addJob(tempDb,['transient'],{id:'transient-error'});
   assert.equal(approveJob(tempDb,transientJob.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const transientClaim=claimNext(tempDb,{now,env:environment});
   finishClaim(tempDb,transientClaim,{error:'timeout'});
   assert.equal(transientJob.state,'paused');
@@ -554,7 +557,7 @@ async function run(){
   const workerErrorDb={books:[book('worker-error')],braveEnrichmentJobs:[]};
   const workerErrorJob=addJob(workerErrorDb,['worker-error'],{id:'worker-error'});
   assert.equal(approveJob(workerErrorDb,workerErrorJob.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   let failedSearchCount=0;
   const failedWorker=createBraveWorker({
     apiKey:'test-only-key',loadDb:()=>workerErrorDb,
@@ -572,7 +575,7 @@ async function run(){
   const sourceErrorDb={books:[book('source-error'),book('next','De geheime opdracht')],braveEnrichmentJobs:[]};
   const sourceErrorJob=addJob(sourceErrorDb,['source-error','next'],{id:'source-error'});
   assert.equal(approveJob(sourceErrorDb,sourceErrorJob.id,{confirmed:true,expectedRequests:6,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const sourceErrorWorker=createBraveWorker({
     apiKey:'test-only-key',loadDb:()=>sourceErrorDb,
     commit:async fn=>fn(sourceErrorDb),delayMs:50,
@@ -603,7 +606,7 @@ async function run(){
   // Exercise the actual asynchronous worker, not only the claim helpers.
   const recoveryDb={books:[book('slow'),book('healthy-worker','De geheime opdracht')],braveEnrichmentJobs:[]};
   const recoveryJob=addJob(recoveryDb,['slow','healthy-worker'],{id:'recovery-worker',source:'trial'});
-  assert.equal(approveJob(recoveryDb,recoveryJob.id,{confirmed:true,expectedRequests:6,expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+  assert.equal(approveJob(recoveryDb,recoveryJob.id,{confirmed:true,expectedRequests:6,expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const visited=[];
   const recoveryWorker=createBraveWorker({apiKey:'test-only-key',loadDb:()=>recoveryDb,commit:async fn=>fn(recoveryDb),delayMs:50,transientDelayMs:50,
     fetchSearch:async(step,claim)=>{visited.push(claim.title);return visited.length===1?{error:'timeout'}:{pages:[]};},
@@ -621,7 +624,7 @@ async function run(){
   // the next title; two consecutive failures stop the approved chunk.
   const mixed={books:[book('timeout'),book('healthy','De geheime opdracht')]};
   const mixedJob=addJob(mixed,['timeout','healthy'],{id:'mixed',source:'trial'});
-  assert.equal(approveJob(mixed,mixedJob.id,{confirmed:true,expectedRequests:6,expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+  assert.equal(approveJob(mixed,mixedJob.id,{confirmed:true,expectedRequests:6,expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const timed=claimNext(mixed,{now,env:environment});
   finishClaim(mixed,timed,{error:'timeout'});
   assert.equal(mixedJob.state,'running');
@@ -637,7 +640,7 @@ async function run(){
   assert.equal(getJobPlan(mixed,mixedJob,{now,env:environment,braveConfigured:true}).possibleMaxRequests,2);
   const outage={books:[book('a'),book('b','B'),book('c','C')]};
   const outageJob=addJob(outage,['a','b','c'],{source:'trial'});
-  assert.equal(approveJob(outage,outageJob.id,{confirmed:true,expectedRequests:6,expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+  assert.equal(approveJob(outage,outageJob.id,{confirmed:true,expectedRequests:6,expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   finishClaim(outage,claimNext(outage,{now,env:environment}),{error:'timeout'});
   finishClaim(outage,claimNext(outage,{now,env:environment}),{error:'request_error'});
   assert.equal(outageJob.state,'paused');
@@ -647,7 +650,7 @@ async function run(){
   const db4={books:[book('z')],braveEnrichmentJobs:[]};
   const paused=addJob(db4,['z'],{id:'paused'});
   assert.equal(approveJob(db4,paused.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const firstClaim=claimNext(db4,{now,env:environment});
   assert.equal(claimNext(db4,{now,env:environment}),null,
     'A persistent in-flight lease prevents parallel requests');
@@ -656,19 +659,19 @@ async function run(){
   assert.equal(db4.braveUsage.reserved,1);
   assert.equal(getJobPlan(db4,paused,{braveConfigured:true,now,env:environment}).canApprove,true);
   assert.equal(approveJob(db4,paused.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   assert.equal(db4.braveUsage.reserved,1,'A second approval cannot erase spent requests');
   const db5={books:[book('credential')],braveEnrichmentJobs:[]};
   const denied=addJob(db5,['credential'],{id:'access-denied'});
   assert.equal(approveJob(db5,denied.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   const attempted=claimNext(db5,{now,env:environment});
   finishClaim(db5,attempted,{error:'unauthorized'});
   assert.equal(denied.state,'paused');
   assert.equal(getJobPlan(db5,denied,{braveConfigured:true,now,env:environment}).canApprove,true,
     'The administrator can explicitly retry after fixing the API key');
   assert.equal(approveJob(db5,denied.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   assert.equal(db5.braveUsage.reserved,1,
     'Reapproval cannot erase the previously reserved API request');
 
@@ -678,7 +681,7 @@ async function run(){
   const pausedDb={books:[book('during-import')],braveEnrichmentJobs:[]};
   const pausedJob=addJob(pausedDb,['during-import'],{id:'during-import'});
   assert.equal(approveJob(pausedDb,pausedJob.id,{confirmed:true,expectedRequests:3,
-    expectedMonth:'2026-11',braveConfigured:true,now,env:environment}).ok,true);
+    expectedMonth:currentMonth,braveConfigured:true,now,env:environment}).ok,true);
   let importActive=false;
   let pendingSearch=false;
   let claimedCommitCount=0;

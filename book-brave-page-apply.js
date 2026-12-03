@@ -5,6 +5,7 @@ const {comparison}=require('./book-enrichment-comparison');
 const {narrativeDescription}=require('./book-brave-description');
 const {approvedDescriptions,identity:descriptionIdentity}=require('./book-enrichment-content');
 const {normalizeLanguage}=require('./isbn-lookup-core-impl');
+const {verifiedEditionConflicts}=require('./book-brave-search-evidence');
 
 function addProvenance(book,field,source){
   if(!book.importProvenance||typeof book.importProvenance!=='object')
@@ -24,13 +25,13 @@ function userEdited(book,field){
       : value!==null&&value!==undefined&&String(value).trim()!=='';
   return populated && source!=='metadata';
 }
-function updateFromPages(db,claim,pages,{imageUrl='',failedCovers=new Set()}={}) {
+function updateFromPages(db,claim,pages,{imageUrl='',failedCovers=new Set(),blockedFields=new Set()}={}) {
   let added=0,newCover=false;
   const evidenceByBook=Object.create(null);
   const approvedIds=new Set(Array.isArray(claim.bookIds)?claim.bookIds:[]);
   for(const book of db.books||[]){
     if(book.personalLoanOnly===true||!approvedIds.has(book.id)||workKey(book)!==claim.key)continue;
-    const conflicts=new Set(comparison(db,book,failedCovers).conflicts.map(c=>c.field));
+    const conflicts=new Set([...comparison(db,book,failedCovers).conflicts.map(c=>c.field),...blockedFields]);
     const isbn=isbnOf(book);
     const evidence=[];
     evidenceByBook[book.id]=evidence;
@@ -40,8 +41,8 @@ function updateFromPages(db,claim,pages,{imageUrl='',failedCovers=new Set()}={})
     };
     const valid=(pages||[]).filter(page=>page&&['isbn','title_author'].includes(page.confidence));
     const editionPages=valid.filter(page=>isbn&&page.confidence==='isbn'&&isValidIsbn(page.isbn)&&toIsbn13(page.isbn)===isbn);
-    const disagreement=field=>new Set(editionPages.map(p=>p[field]).filter(v=>v!==null&&v!==undefined&&v!=='')
-      .map(v=>String(v).trim().toLocaleLowerCase('nl-NL'))).size>1;
+    const verifiedBlocks=new Set(verifiedEditionConflicts(isbn,editionPages));
+    const disagreement=field=>verifiedBlocks.has(field);
     for(const page of [...valid].sort((a,b)=>Number(editionPages.includes(b))-Number(editionPages.includes(a)))){
       if(!page||!['isbn','title_author'].includes(page.confidence))continue;
       const exactEdition=Boolean(isbn&&page.confidence==='isbn'&&isValidIsbn(page.isbn)&&toIsbn13(page.isbn)===isbn);

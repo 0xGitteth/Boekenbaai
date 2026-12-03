@@ -459,9 +459,14 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         for(const copy of data.copies||[]){
           const item=make('section','bb-review__brave-items');
           item.append(make('strong','',copy.title+' · '+copy.author+(copy.barcode?' · Barcode '+copy.barcode:'')+(copy.bookId?' · ID '+copy.bookId.slice(0,8):'')));
+          const fieldChoices=[];
+          for(const field of copy.blockedFields||[])item.append(make('p','hint','Niet voorgesteld wegens tegenstrijdige broninformatie: '+(trialFields[field]||field)+'. Controleer dit veld afzonderlijk.'));
           for(const change of copy.changes||[]){
             const detail=make('details');
-            detail.append(make('summary','',trialFields[change.field]||change.field),
+            const choice=make('input');choice.type='checkbox';choice.checked=false;
+            const label=make('label','hint');label.append(choice,document.createTextNode(' Dit veld opslaan'));
+            fieldChoices.push({field:change.field,choice});
+            detail.append(make('summary','',trialFields[change.field]||change.field),label,
               make('p','hint','Huidig: '+showValue(change.before)),
               make('p','','Voorstel: '+showValue(change.after)));
             for(const source of change.sources||[])detail.append(make('p','hint',trialStatus(source.confidence)+' · '+source.url));
@@ -480,19 +485,35 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
                 const fields=[hint.isbn?'ISBN '+hint.isbn:'',hint.publisher||'',hint.pageCount?hint.pageCount+' pagina’s':'',hint.publishedYear||'',hint.language||''].filter(Boolean);
                 article.append(make('p','hint','Boekgegevens uit zoekresultaat (nog controleren): '+fields.join(' · ')));
               }
+              for(const hint of source.editionHints||[])article.append(make('p','hint','Te controleren: '+(trialFields[hint.field]||hint.field)+' · '+hint.value));
+              for(const lead of source.descriptionLeads||[])article.append(make('p','hint','Mogelijke beschrijving (nog controleren): '+lead));
               for(const snippet of source.snippets||[])article.append(make('p','',snippet));
               detail.append(article);
             }
             const remainingMs=group.expiresAt-Date.now();
             if(remainingMs>0){item.append(detail);setTimeout(()=>detail.remove(),Math.min(remainingMs,600000));}
           }
-          if(copy.changes?.length&&data.state!=='running'){
-            const save=button('Brave-aanvullingen voor dit exemplaar opslaan','btn btn--secondary');
+          if(!data.dismissedAt&&['paused','complete','awaiting_approval'].includes(data.state)){
+            const verify=button('Oorspronkelijke bron controleren (geen Brave-verzoek)','btn btn--secondary');
+            verify.addEventListener('click',async()=>{
+              const url=window.prompt('Plak de link naar de oorspronkelijke boekpagina (bijvoorbeeld de uitgever).','');
+              if(!url||!window.confirm('Deze bron controleren voor dit boek, zonder Brave-verzoek?'))return;
+              verify.disabled=true;
+              try{await request(base+'/trial-source',{confirm:true,bookId:copy.bookId,revision:copy.revision,url:url.trim()});void showBraveTrial(jobId);void refreshBrave();}
+              catch(error){item.append(make('p','hint',error.message));verify.disabled=false;}
+            });
+            item.append(verify);
+          }
+          if(copy.changes?.length&&data.state!=='running'&&!data.dismissedAt){
+            const save=button('Geselecteerde Brave-aanvullingen opslaan','btn btn--secondary');
+            save.disabled=true;
+            for(const {choice} of fieldChoices)choice.addEventListener('change',()=>{save.disabled=!fieldChoices.some(f=>f.choice.checked);});
             save.addEventListener('click',async()=>{
-              if(!window.confirm('De getoonde aanvullingen opslaan?'))return;
+              const fields=fieldChoices.filter(f=>f.choice.checked).map(f=>f.field);
+              if(!fields.length||!window.confirm('Alleen de '+fields.length+' geselecteerde aanvullingen opslaan?'))return;
               save.disabled=true;
               try{
-                await request(base+'/trial-apply',{confirm:true,bookId:copy.bookId,revision:copy.revision});
+                await request(base+'/trial-apply',{confirm:true,bookId:copy.bookId,revision:copy.revision,fields});
                 void showBraveTrial(jobId);void refreshBrave();
               }catch(error){item.append(make('p','hint',error.message));save.disabled=false;}
             });
@@ -714,7 +735,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     let repeatBraveChecks = false;
     const duration=value=>Number.isFinite(value)?(value/1000).toFixed(2)+' s':'duur niet bewaard';
     const sourceFailureText=f=>[f.url||'URL niet bewaard',f.stage==='robots'?'robots.txt':'Bronpagina',f.phase||'',f.reason||'onbekende fout',f.errorCode||'',f.httpStatus?'HTTP '+f.httpStatus:'',duration(f.elapsedMs)].filter(Boolean).join(' · ');
-    const diagnosticText=d=>['Brave '+(d.apiOk?'antwoord ontvangen':'geen geldig antwoord'),d.candidates??'onbekend','zoekresultaten',d.verifiedPages??'onbekend','geverifieerde pagina’s','API: '+duration(d.apiElapsedMs),'totaal: '+duration(d.elapsedMs),d.httpStatus?'HTTP '+d.httpStatus:'',d.errorCode||''].filter(v=>v!==''&&v!==null).join(' ');
+    const diagnosticText=d=>[d.query?'Zoekopdracht: '+d.query+' ·':'',d.structuredResults!=null?d.structuredResults+' gestructureerde resultaten ·':'','Brave '+(d.apiOk?'antwoord ontvangen':'geen geldig antwoord'),d.candidates??'onbekend','zoekresultaten',d.verifiedPages??'onbekend','geverifieerde pagina’s','API: '+duration(d.apiElapsedMs),'totaal: '+duration(d.elapsedMs),d.httpStatus?'HTTP '+d.httpStatus:'',d.errorCode||''].filter(v=>v!==''&&v!==null).join(' ');
     function bravePauseReason(code) {
       const reasons = {
         budget_exhausted: 'Het ingestelde zoekbudget is bereikt.',
@@ -815,7 +836,8 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             for(const failure of job.lastFailure.sourceFailures||[])item.append(make('p','hint','Bron overgeslagen: '+sourceFailureText(failure)));
           }
           if(job.lastError&&!job.lastFailure&&job.updatedAt)item.append(make('p','hint','Taak laatst bijgewerkt: '+new Date(job.updatedAt).toLocaleString('nl-NL')+' (exacte foutdatum niet bewaard).'));
-          if(job.trialBudget)item.append(make('p','hint',(job.trialBudget.legacy?'Sinds vastlegging resterende toestemming: ':'Proefbudget totaal: ')+job.trialBudget.used+' van '+job.trialBudget.limit+' verzoeken gebruikt; '+job.trialBudget.remaining+' resterend.'));
+          if(job.trialBudget)item.append(make('p','hint',(job.trialBudget.legacy?'Vastgelegde cumulatieve grens: ':'Technische proefgrens: ')+job.trialBudget.used+' van '+job.trialBudget.limit+' verzoeken gebruikt; '+job.trialBudget.remaining+' technisch mogelijk. Dit is geen toestemming om verder te zoeken.'));
+          if(job.source==='trial'&&job.state!=='running')item.append(make('p','hint','Geen actieve toestemming voor nieuwe verzoeken. Laatste ronde: '+job.reservedRequests+' verzoeken gebruikt'+(job.lastApprovedMaxRequests!=null?' van maximaal '+job.lastApprovedMaxRequests:'')+'.'));
           if(job.legacyBudgetRequired&&job.state!=='complete')item.append(make('p','hint','Deze oudere proef heeft geen betrouwbare cumulatieve teller. Controleer de eerder verleende toestemming en leg het resterende aantal vast voordat je hervat.'));
           if(job.trialBudget?.remaining===0&&job.needsBrave>0)item.append(make('p','hint','De harde proeflimiet is bereikt. Er worden geen extra verzoeken uitgevoerd. Beoordeel de resultaten of beëindig deze proef.'));
           if(job.source==='trial'&&job.state!=='running'){
