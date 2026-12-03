@@ -316,6 +316,30 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       }
       const q=jobSearch.value.trim().toLocaleLowerCase('nl-NL');
       const filtered=(data?.jobs||[]).filter(j=>[j.title,j.author,j.isbn].some(x=>String(x||'').toLocaleLowerCase('nl-NL').includes(q)));
+      const undo=(data?.coverUndo||[]).filter(j=>[j.title,j.author,j.isbn].some(x=>String(x||'').toLocaleLowerCase('nl-NL').includes(q)));
+      if(undo.length){
+        const history=make('section','bb-review__brave-job');
+        history.append(make('h5','','Automatische omslagwijzigingen herstellen'));
+        for(const entry of undo.slice(0,jobLimit)){
+          const row=make('div','bb-review__brave-items');
+          row.append(make('p','hint',entry.title+' — '+entry.author));
+          if(!entry.canRestore)row.append(make('p','hint','Oorspronkelijk bestand ontbreekt; geen automatische herstelactie mogelijk.'));
+          else{
+            const restore=button(entry.improved?'Vorige omslag herstellen':'Automatisch toegevoegde omslag verwijderen');
+            restore.disabled=active();
+            restore.addEventListener('click',async()=>{
+              if(busy||active()||!window.confirm('Herstel de vorige omslagkeuze voor dit boek? De keuze wordt beschermd tegen automatische wijziging.'))return;
+              busy=true;restore.disabled=true;updateStart();
+              try{await request(base+'/cover/rollback',{confirm:true,auditId:entry.auditId,revision:entry.revision});feedback.textContent='Vorige omslagkeuze hersteld en beschermd.';}
+              catch(error){feedback.textContent=error.message||'Omslag herstellen mislukt.';}
+              finally{busy=false;await refresh();}
+            });
+            row.append(restore);
+          }
+          history.append(row);
+        }
+        jobs.append(history);
+      }
       const pending=filtered.filter(j=>j.state==='review'&&(j.result?.claims||[]).some(c=>!(j.approvedIds||[]).includes(c.id)));
       const priority=new Set(pending.map(j=>j.id));
       for(const job of [...pending,...filtered.filter(j=>!priority.has(j.id))].slice(0,jobLimit)){
@@ -426,7 +450,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         }
         jobs.append(item);
       }
-      if(filtered.length>jobLimit){const more=button('Meer onderzoeksresultaten tonen');more.addEventListener('click',()=>{jobLimit+=20;renderJobs();});jobs.append(more);}
+      if(filtered.length>jobLimit||undo.length>jobLimit){const more=button('Meer onderzoeksresultaten tonen');more.addEventListener('click',()=>{jobLimit+=20;renderJobs();});jobs.append(more);}
     }
     async function refresh(){
       if(busy||!panel.isConnected)return;
