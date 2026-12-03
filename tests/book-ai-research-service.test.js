@@ -420,13 +420,15 @@ async function main(){
   assert.equal(pauseDb.aiBookResearch.jobs[0].used.search,1);
   assert.deepEqual(pauseDb.aiBookResearch.jobs[0].checkpoint.pendingUrls,[]);
   // New ISBN probes share the existing source gate and the durable job cap.
-  const isbnDb=database(),isbnBook=isbnDb.books[0],probes=[];
+  const isbnDb=database(),isbnBook=isbnDb.books[0],probes=[],gateClaims=[];
+  const {createSourceGate}=require('../book-enrichment-source-gate');
+  const realIsbnGate=createSourceGate({now:()=>now});
   recordCheck(isbnDb,isbnBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,tags:['Horses']}},{source:'boekenbase',now:new Date(now)});
   const isbnService=createResearchService({settings:{...settings,autoEdition:true},loadDb:()=>isbnDb,commit:async fn=>fn(isbnDb),now:()=>now,autoSchedule:false,
     isbnSources:{list:()=>['boekenbase','bureau_isbn','easycb','google_books','open_library'].map(id=>({id,enabled:true})),
       probe:async(source,b)=>{probes.push(source);assert.equal(isbnDb.aiBookResearch.jobs[0].used.isbn,probes.length);assert.equal(b.metadataIsbn,book.metadataIsbn);
         return {status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:300,tags:['Horses']}};}},
-    isbnGate:{claim:()=>({ok:true,finish:()=>{}})},
+    isbnGate:{claim:source=>{gateClaims.push(source);return realIsbnGate.claim(source);}},
     fetchImpl:async(url)=>url.includes('tavily')?new Response(JSON.stringify({usage:{credits:1},results:[]})):
       new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify({claims:[]})}}]}))});
   assert.equal((await isbnService.start({...body,limits:{...body.limits,maxIsbnLookups:2}},actor)).ok,true);
@@ -434,6 +436,24 @@ async function main(){
   assert.deepEqual(probes,['bureau_isbn','easycb']);assert.equal(isbnBook.pageCount,300);
   assert.equal(isbnService.status().jobs[0].isbnAttempts.length,2);
   assert.equal(isbnService.status().jobs[0].used.isbn,2);
+  assert.deepEqual(gateClaims,['bureau_isbn','easycb'],'exhausted durable allowance must not claim unused source gates');
+  // Simulate six consecutive jobs sharing the production gate. The sixth
+  // must be able to fall back when the first source reaches its minute cap.
+  const sharedGate=createSourceGate({now:()=>now}),sharedProbes=[];
+  for(let i=0;i<6;i++){
+    const d=database();
+    const svc=createResearchService({settings,loadDb:()=>d,commit:async fn=>fn(d),now:()=>now,autoSchedule:false,
+      isbnSources:{list:()=>['boekenbase','bureau_isbn','easycb','open_library'].map(id=>({id,enabled:true})),
+        probe:async(source,b)=>{sharedProbes.push(source);return {status:'found',metadata:{isbn:b.metadataIsbn,title:b.title,author:b.author,tags:['Horses']}};}},
+      isbnGate:sharedGate,
+      fetchImpl:async(url)=>url.includes('tavily')?new Response(JSON.stringify({usage:{credits:1},results:[]})):
+        new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify({claims:[]})}}]}))});
+    assert.equal((await svc.start({...body,limits:{...body.limits,maxIsbnLookups:1}},actor)).ok,true);
+    await svc.runOnce();
+    assert.equal(d.aiBookResearch.jobs[0].used.isbn,1);
+  }
+  assert.deepEqual(sharedProbes,['boekenbase','boekenbase','boekenbase','boekenbase','boekenbase','bureau_isbn']);
+  const unused=sharedGate.claim('easycb');assert.equal(unused.ok,true);unused.finish('found');
   const batchDb=database();
   batchDb.books.push({...structuredClone(book),id:'book2',title:'Ander boek',metadataIsbn:'9789048863228'}, {...structuredClone(book),id:'hidden',title:'Verborgen',catalogHidden:true});
   const {collectionPlan,enqueueCollection,changeBatch,batchView}=require('../book-ai-research-service');
