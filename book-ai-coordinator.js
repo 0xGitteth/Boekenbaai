@@ -135,7 +135,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         imageData.push({type:'image_url',image_url:{url:'data:image/'+(d.format==='jpg'?'jpeg':d.format)+';base64,'+bytes.toString('base64')}});
       }
     }
-    const attempts=[];
+    const attempts=[],metrics=[];
     for(const c of providers){
       if(!validConfig(c))continue;
       for(const model of c.models){
@@ -147,10 +147,13 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(requestTokens>200000)continue;
         let permit;
         try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,now:now()}),purpose));}
-        catch{return {ok:false,status:'ledger_unavailable',attempts};}
+        catch{return {ok:false,status:'ledger_unavailable',attempts,metrics};}
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
-        let outcome='invalid_response',mustBlock=false;
+        let outcome='invalid_response',mustBlock=false,reportedTokens=null;
+        const startedAt=now();
+        const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:permit.tokens,reportedTokens,
+          elapsedMs:Math.max(0,now()-startedAt)});
         try{
           const body={model,messages:[{role:'system',content:system},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
@@ -163,24 +166,27 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           else{
             const payload=await boundedJson(res);
             const used=payload?.usage?.total_tokens;
+            if(Number.isSafeInteger(used)&&used>=0)reportedTokens=used;
             if(!Number.isSafeInteger(used)||used<0||used>permit.tokens){outcome='usage_unverified';mustBlock=true;}
             else{
               const content=payload?.choices?.[0]?.message?.content;
               if(typeof content==='string'&&content.length<=100000){
                 try{
                   const value=validate(JSON.parse(content));
-                  if(value!==null&&value!==undefined&&value!==false)
-                    return {ok:true,value,provider:c.id,model,attempts};
+                  if(value!==null&&value!==undefined&&value!==false){
+                    metrics.push(metric('ok'));
+                    return {ok:true,value,provider:c.id,model,attempts,metrics};
+                  }
                 }catch{}
               }
             }
           }
         }catch{outcome=controller.signal.aborted?'timeout':'provider_error';}
         finally{clearTimeout(timer);}
-        attempts.push({provider:c.id,status:outcome});
+        attempts.push({provider:c.id,status:outcome});metrics.push(metric(outcome));
         if(mustBlock){
           try{await commit(db=>block(db,c));}
-          catch{return {ok:false,status:'ledger_unavailable',attempts};}
+          catch{return {ok:false,status:'ledger_unavailable',attempts,metrics};}
           break;
         }
         // A provider-wide quota or network issue should not be retried on
@@ -188,7 +194,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(outcome!=='invalid_response')break;
       }
     }
-    return {ok:false,status:'no_provider',attempts};
+    return {ok:false,status:'no_provider',attempts,metrics};
   }
   return {ask};
 }
