@@ -142,24 +142,44 @@ function approvedKnowledge(db,book){
   return entry.claims.slice(0,200).filter(c=>c?.identity===identity&&c.status==='approved'
     &&(TYPES.has(c.type)||CONTENT_TYPES.has(c.type))&&typeof c.label==='string'&&c.label.trim());
 }
-function approvedAdvisorTraits(db,book){
-  const found=new Map();
+function approvedConcepts(db,book){
+  const found=new Map(),strength={central:3,important:2,present:1};
   const manual=Array.isArray(book?.manualThemes)&&book.manualThemes.length
     ||book?.importProvenance?.fieldSources?.themes?.sourceType==='manual';
   for(const claim of approvedKnowledge(db,book)){
     if(!['subject','theme','genre','activity','story_element','reading_trait','motif'].includes(claim.type)
-      ||(manual&&claim.type==='theme')||!['central','important','present'].includes(claim.relevance))continue;
+      ||(manual&&claim.type==='theme')||!Object.hasOwn(strength,claim.relevance))continue;
     const concept=conceptFor(claim.label);
     // Only the canonical concept assigned at approval may supply evidence.
     // Unknown free text and generic summaries must not produce implicit tags.
     if(!concept||concept.id!==claim.conceptId||concept.type!==claim.type)continue;
+    const prior=found.get(concept.id);
+    if(!prior||strength[claim.relevance]>strength[prior.relevance])
+      found.set(concept.id,{id:concept.id,label:concept.label,type:concept.type,relevance:claim.relevance});
+  }
+  return [...found.values()].sort((a,b)=>strength[b.relevance]-strength[a.relevance]||a.label.localeCompare(b.label,'nl'));
+}
+function approvedAdvisorTraits(db,book){
+  const found=new Map();
+  for(const concept of approvedConcepts(db,book)){
     for(const [trait,wanted] of advisorIds){
       if(!matchesConcept(concept.id,wanted))continue;
-      const weight=claim.relevance==='present'?1:3;
+      const weight=concept.relevance==='present'?1:3;
       found.set(trait,Math.max(weight,found.get(trait)||0));
     }
   }
   return [...found].sort(([a],[b])=>a.localeCompare(b));
+}
+// Public projection contains canonical labels only, not administrator job
+// state, raw source descriptions, model output, IDs of people or source keys.
+// Keep the original display themes distinct from the supplemental subjects.
+function researchTopicProjection(db,book){
+  return book?.personalLoanOnly===true||book?.catalogHidden===true?[]:approvedConcepts(db,book);
+}
+function researchTopicMatches(topics,query){
+  if(typeof query!=='string'||query.length>150)return false;
+  const wanted=conceptFor(query);
+  return Boolean(wanted&&Array.isArray(topics)&&topics.some(c=>matchesConcept(c.id,wanted.id)));
 }
 function targetFor(book){
   if(!book||book.personalLoanOnly===true||typeof book.title!=='string'||typeof book.author!=='string'
@@ -249,4 +269,4 @@ async function analyzeBook({book,pages,coordinator}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={approvedKnowledge,approvedAdvisorTraits,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};
+module.exports={approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};

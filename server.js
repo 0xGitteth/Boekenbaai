@@ -21,6 +21,7 @@ const {createEnrichmentSources}=require('./book-enrichment-sources');
 const {createSourceGate}=require('./book-enrichment-source-gate');
 const {createCollectionWorker}=require('./book-enrichment-collection-worker');
 const {createResearchService}=require('./book-ai-research-service');
+const {researchTopicProjection,researchTopicMatches}=require('./book-research-knowledge');
 const {startRun,cancelRun,pauseRun,resumeRun,runStatus,applyRun}=require('./book-enrichment-collection');
 const {report:enrichmentReport,details:enrichmentDetails}=require('./book-enrichment-report');
 const {comparison,compareEdition,applyComparison}=require('./book-enrichment-comparison');
@@ -4608,6 +4609,7 @@ async function handleApi(req, res, requestUrl) {
           ||ownBookIds.has(book.id))
         .map(book=>({
           ...withBorrowCount(catalogProjection(book,loanOwners),borrowCounts),
+          researchTopics:researchTopicProjection(db,book),
           reservationHeld:Boolean(reservationQueue.holdFor(db,book.id)),
           reservationMine:user?.role==='student'
             &&reservationQueue.readyFor(db,book,user.id),
@@ -4633,6 +4635,8 @@ async function handleApi(req, res, requestUrl) {
           );
         });
       }
+      const topic=requestUrl.searchParams.get('topic');
+      if(topic)books=books.filter(book=>researchTopicMatches(book.researchTopics,topic));
       return sendJson(res, 200, books.map((book) => sanitizeBookForResponse(book)));
     }
 
@@ -4691,7 +4695,7 @@ async function handleApi(req, res, requestUrl) {
       if(user?.role!=='admin'&&isHidden(book)&&!isOwnLoan)
         return sendJson(res,404,{message:'Boek niet gevonden'});
       const payload = withBorrowCount(catalogProjection(book,studentLoanIds(db)), borrowCounts);
-      return sendJson(res, 200, sanitizeBookForResponse(payload));
+      return sendJson(res, 200, sanitizeBookForResponse({...payload,researchTopics:researchTopicProjection(db,book)}));
     }
 
     const bookImportInfoMatch = requestUrl.pathname.match(/^\/api\/books\/([\w-]+)\/import-info$/);
