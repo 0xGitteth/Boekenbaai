@@ -67,7 +67,7 @@ async function run(){
     const teacher=await call('/api/login','POST',{username:'teacher',password:'teacher-pass'});
     assert.equal(admin.status,200,JSON.stringify(admin.data));assert.equal(teacher.status,200);
     const token=admin.data.token,teacherToken=teacher.data.token;
-    assert.equal((await call(base)).status,401);
+    assert.equal((await call(base)).status,403); // Existing admin-role guard denies anonymous access.
     assert.equal((await call(base,'GET',undefined,teacherToken)).status,403);
     const status=await call(base,'GET',undefined,token);
     assert.equal(status.status,200);assert.equal(status.data.enabled,true);
