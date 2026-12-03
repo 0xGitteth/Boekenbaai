@@ -1,7 +1,7 @@
 'use strict';
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
-const {discoverPages}=require('./book-brave-fetch');
+const {discoverPages,parseResearchPage}=require('./book-brave-fetch');
 const {targetFor,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'beschrijving samenvatting uitgever',
@@ -136,7 +136,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';break;}
     const candidates=result.pages.filter(p=>!urls.has(p.url));
     let found=[];
-    try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length)});}
+    try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage});}
     catch{attempts.push({intent,provider:result.provider,status:'page_error'});continue;}
     for(const p of found)keep(p);
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});

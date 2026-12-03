@@ -1,6 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
+const {parseResearchPage,parseBookPage}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
 const {normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
@@ -87,6 +88,17 @@ async function main(){
   assert.equal(sr.provider,'tavily');assert.equal(searchCalls[0].body.type,'lite');
   assert.equal(searchCalls[1].body.auto_parameters,false);assert.equal(searchCalls[1].body.include_raw_content,false);
   assert.equal(searchDb.aiResearchQuota.exa.unit,'microdollars');assert.equal(searchDb.aiResearchQuota.tavily.unit,'credits');
+  const reviewHtml='<html><h1>Boekverslag Nederlands Testboek door Testauteur</h1><article><p>De hoofdpersoon is een meisje dat dol is op paarden. Ze bezoekt een manege en leert daar paardrijden. Vriendschap speelt een grote rol.</p><h2>Reacties</h2><p>Onverwant commentaar</p></article></html>';
+  const review=parseResearchPage(reviewHtml,targetFor(book),'https://example.org/review');
+  assert.equal(review.sourceKind,'analysis');assert.equal(review.confidence,'title_author');assert.equal(review.isbn,'');
+  assert.ok(review.researchText.includes('manege'));assert.ok(!review.researchText.includes('Onverwant commentaar'));
+  assert.equal(parseResearchPage(reviewHtml.replace('door Testauteur','door Andere Auteur'),targetFor(book),'https://example.org/review'),null);
+  assert.equal(parseResearchPage(reviewHtml.replace('Testboek door','Testboek 2 door'),targetFor(book),'https://example.org/review'),null);
+  assert.equal(parseBookPage(reviewHtml,targetFor(book),'https://example.org/review'),null);
+  const reviewEvidence=prepareEvidence(book,[review]);
+  const character=proposals(book,reviewEvidence,{claims:[{type:'character',label:'Een meisje dat van paarden houdt',relevance:'central',sourceId:'s1',quote:'een meisje dat dol is op paarden'}]});
+  assert.equal(character[0].scope,'work');assert.equal(character[0].sourceKind,'analysis');
+  assert.equal(character[0].conceptId,null);assert.ok(!JSON.stringify(character).includes('een meisje dat dol is op paarden'));
   const intents=[];
   const outcome=await researchBook({book,maxQueries:2,searcher:{search:async(target,intent)=>{
     intents.push(intent);return {ok:true,provider:'mock',pages:[{url:'https://example.org/'+intent,title:book.title,description:'verzonnen informatie'}]};
