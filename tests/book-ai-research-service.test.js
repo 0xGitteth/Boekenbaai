@@ -482,6 +482,36 @@ async function main(){
   }
   assert.deepEqual(sharedProbes,['boekenbase','boekenbase','boekenbase','boekenbase','boekenbase','bureau_isbn']);
   const unused=sharedGate.claim('easycb');assert.equal(unused.ok,true);unused.finish('found');
+  // A benchmark pins one exact model and one cached source corpus. No
+  // search, ISBN, image request or automatic field/knowledge application.
+  const benchDb=database(),benchBook=benchDb.books[0],benchCalls=[];
+  recordCheck(benchDb,benchBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,tags:['Horses']}},{source:'boekenbase',now:new Date(now)});
+  const benchSettings={...settings,autoKnowledge:true,autoEdition:true,autoCover:true,autoCoverUpgrade:true,
+    ai:[{...ai,models:['first','second']}]};
+  const benchService=createResearchService({settings:benchSettings,loadDb:()=>benchDb,commit:async fn=>fn(benchDb),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url,options)=>{
+      const payload=JSON.parse(options.body);benchCalls.push(payload);
+      assert.ok(url.includes('groq'));assert.equal(payload.model,'second');
+      assert.ok(!options.body.includes('PRIVATE-COPY')&&!options.body.includes('private-learner'));
+      return new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:'s1',quote:'Horses'}]})}}]}));
+    }});
+  const benchInput={confirm:true,bookId:book.id,revision:bookRevision(benchBook),benchmark:{provider:'groq',model:'second'}};
+  assert.deepEqual(benchService.status().benchmarkModels,[{provider:'groq',model:'first'},{provider:'groq',model:'second'}]);
+  assert.equal((await benchService.start({...benchInput,benchmark:{provider:'groq',model:'unconfigured'}},actor)).status,'invalid_benchmark_model');
+  const beforeBenchBook=structuredClone(benchBook);
+  assert.equal((await benchService.start(benchInput,actor)).ok,true);
+  assert.equal((await benchService.runOnce()).state,'complete');
+  const benchJob=benchService.status().jobs[0];
+  assert.deepEqual(benchJob.used,{ai:1,search:0,pages:0,covers:0,isbn:0});
+  assert.equal(benchJob.result.analysisModel,'second');assert.equal(benchJob.result.benchmarkMetrics[0].reportedTokens,40);
+  assert.equal(benchJob.result.claims[0].conceptId,'horses');
+  assert.deepEqual(benchDb.books[0],beforeBenchBook);assert.deepEqual(benchDb.aiBookResearch.knowledge,{});
+  assert.equal((await benchService.approveClaims({jobId:benchJob.id,revision:benchJob.reviewRevision,claimIds:[benchJob.result.claims[0].id],confirm:true},actor)).status,'stale_review');
+  assert.equal((await benchService.start(benchInput,actor)).ok,true);
+  recordCheck(benchDb,benchBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,tags:['Baking']}},{source:'easycb',now:new Date(now)});
+  await benchService.runOnce();
+  assert.equal(benchCalls.length,1);assert.equal(benchService.status().jobs[0].error,'benchmark_evidence_changed');
+  assert.equal(benchService.status().jobs[0].used.ai,0);
   const batchDb=database();
   batchDb.books.push({...structuredClone(book),id:'book2',title:'Ander boek',metadataIsbn:'9789048863228'}, {...structuredClone(book),id:'hidden',title:'Verborgen',catalogHidden:true});
   const {collectionPlan,enqueueCollection,changeBatch,batchView}=require('../book-ai-research-service');
