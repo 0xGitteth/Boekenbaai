@@ -257,6 +257,51 @@ async function main(){
   assert.equal(missingDb.aiBookResearch.jobs.at(-1).revision,bookRevision(missingBook));
   const {safeMissingCoverChoice}=require('../book-ai-cover-selection');
   assert.equal(safeMissingCoverChoice(missingDb,missingDb.aiBookResearch,missingBook),null);
+  // Pair comparison must reserve both images and reuse only exact hashed bytes.
+  const {compareCoverPair,upgradeQualityProven,safeUpgradeChoice}=require('../book-ai-cover-selection');
+  // Insert a harmless PNG text chunk so the two valid files have different hashes.
+  const {crc32}=require('node:zlib');
+  const data=Buffer.from('Comment\0original');
+  const chunk=Buffer.alloc(data.length+12);chunk.writeUInt32BE(data.length,0);chunk.write('tEXt',4);data.copy(chunk,8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4,-4)),chunk.length-4);
+  const currentFixture=Buffer.concat([fixture.subarray(0,-12),chunk,fixture.subarray(-12)]);
+  const currentHash=measureCover(currentFixture).contentHash;
+  assert.ok(currentHash&&currentHash!==measureCover(fixture).contentHash);
+  const currentLocal='/api/covers/'+currentHash+'.png';
+  const pairAnswer={design:'same',better:'candidate',uncertain:false,currentFlags:['blurred'],candidateFlags:[]};
+  const pairDb={},pairCalls=[];
+  const pairCoordinator=createCoordinator({providers:[{...ai,visionModels:['mock'],pairVisionModels:['mock'],visionInputTokenCeiling:10000}],commit:async fn=>fn(pairDb),now:()=>now,fetchImpl:async(url,options)=>{
+    pairCalls.push(JSON.parse(options.body));
+    assert.equal(pairCalls.at(-1).messages[1].content.length,3);
+    assert.ok(pairDb.aiResearchQuota.groq.day.tokens>=20000);
+    return new Response(JSON.stringify({usage:{total_tokens:500},choices:[{message:{content:JSON.stringify(pairAnswer)}}]}));
+  }});
+  const pair=await compareCoverPair(book,currentFixture,fixture,pairCoordinator);
+  assert.equal(pair.ok,true);assert.equal(pairCalls.length,1);assert.equal(upgradeQualityProven(pair.comparison),true);
+  assert.equal(upgradeQualityProven({...pair.comparison,design:'different'}),false);
+  assert.equal(upgradeQualityProven({...pair.comparison,currentFlags:[]}),false);
+  assert.equal(upgradeQualityProven({...pair.comparison,candidateFlags:['watermark']}),false);
+  const upgradeDb=database(),upgradeBook=upgradeDb.books[0];
+  Object.assign(upgradeBook,{coverUrl:'https://example.org/current.png',localCoverUrl:currentLocal,importProvenance:{fieldSources:{coverUrl:{sourceType:'metadata',sourceDetail:'easycb'}}}});
+  recordCheck(upgradeDb,upgradeBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,coverUrl:coverOne}},{source:'boekenbase',now:new Date(now)});
+  let upgrades=0,upgradePairCalls=0;
+  const upgradeService=createResearchService({settings:{...settings,autoCoverUpgrade:true,ai:[{...ai,visionModels:['mock'],pairVisionModels:['mock'],visionInputTokenCeiling:10000}]},
+    loadDb:()=>upgradeDb,commit:async fn=>fn(upgradeDb),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url,options)=>{
+      if(url.includes('tavily'))return new Response(JSON.stringify({usage:{credits:1},results:[]}));
+      const payload=JSON.parse(options.body),content=payload.messages[1].content;
+      if(Array.isArray(content)&&content.length===3)upgradePairCalls++;
+      const answer=Array.isArray(content)?(content.length===3?pairAnswer:front):{intent:'description'};
+      return new Response(JSON.stringify({usage:{total_tokens:500},choices:[{message:{content:JSON.stringify(answer)}}]}));
+    },coverDownloader:async()=>fixture,readCoverBuffer:url=>url===currentLocal?currentFixture:null,
+    saveCoverBuffer:async buffer=>{assert.deepEqual(buffer,fixture);upgrades++;return local;},
+    hasCoverAsset:url=>[local,currentLocal].includes(url)});
+  assert.equal((await upgradeService.start({...body,revision:bookRevision(upgradeBook),limits:{...body.limits,maxCoverCandidates:1,maxAiRequests:4}},actor)).ok,true);
+  await upgradeService.runOnce();
+  assert.equal(upgrades,1);assert.equal(upgradePairCalls,1);
+  assert.equal(upgradeBook.localCoverUrl,local);assert.equal(upgradeDb.aiBookResearch.jobs.at(-1).result.autoCover.improved,true);
+  assert.equal(upgradeDb.aiBookResearch.autoCoverAudit[0].localBefore,currentLocal);
+  assert.equal(safeUpgradeChoice(upgradeDb,upgradeDb.aiBookResearch,{...upgradeBook,coverUrl:'https://example.org/current.png',localCoverUrl:currentLocal,coverCrop:{x:1}},upgradeDb.aiBookResearch.jobs.at(-1).result.coverComparison),null);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const claim=claimJob(stale,now);assert.ok(claim);
   stale.books[0].title='Ander boek';

@@ -268,12 +268,16 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           }
           item.append(detail);
         }
-        if(job.result?.autoCover)item.append(make('p','hint','Ontbrekende omslag automatisch toegevoegd en lokaal opgeslagen.'));
+        if(job.result?.autoCover)item.append(make('p','hint',job.result.autoCover.improved?'Bestaande omslag automatisch verbeterd en lokaal opgeslagen.':'Ontbrekende omslag automatisch toegevoegd en lokaal opgeslagen.'));
         if(job.covers?.candidates?.length){
           const detail=make('div','bb-review__brave-items');
           detail.append(make('h6','','Omslagkandidaten'),
-            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Beeldkwaliteit en visuele overeenstemming worden afzonderlijk beoordeeld. Bestaande omslagen worden niet automatisch vervangen.'),
+            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Beeldkwaliteit en visuele overeenstemming worden afzonderlijk beoordeeld. Vervanging is alleen mogelijk na gecontroleerde vergelijking van hetzelfde omslagontwerp.'),
             make('p','hint','Bestanden beoordeeld: '+(job.used?.covers||0)+' / '+(job.limits.maxCoverCandidates||0)));
+          if(job.result?.coverComparison){
+            const p=job.result.coverComparison;
+            detail.append(make('p','hint','Vergelijking huidige omslag: '+({same:'zelfde ontwerp',different:'ander ontwerp',unknown:'onzeker ontwerp'})[p.design]+' · '+({candidate:'kandidaat beter',current:'huidige beter',equal:'gelijkwaardig',unknown:'kwaliteit onzeker'})[p.better]+(p.uncertain?' · onzeker':'')));
+          }
           if(job.covers.visualConflict)detail.append(make('p','hint','Meerdere verschillende afbeeldingsbestanden komen in aanmerking. De exacte uitvoering is onzeker.'));
           for(const candidate of job.covers.candidates){
             const measured=candidate.assessment?.status==='measured',m=candidate.assessment;

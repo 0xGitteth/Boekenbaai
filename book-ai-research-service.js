@@ -5,7 +5,7 @@ const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinato
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
 const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
-const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover}=require('./book-ai-cover-selection');
+const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
 const MAX_JOBS=30,LEASE_MS=10*60*1000;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -29,7 +29,7 @@ function readResearchConfig(env=process.env){
   };
   const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
   return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,
-    autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',error:null};
+    autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',autoCoverUpgrade:env.BOEKENBAAI_AI_AUTO_COVER_UPGRADE==='true',error:null};
 }
 function activeAdmin(db,id){
   return typeof id==='string'&&Boolean((db.users||[]).find(u=>u.id===id&&u.role==='admin'
@@ -190,7 +190,7 @@ function recordCheckpoint(db,claim,checkpoint,now){
   job.leaseUntil=now+LEASE_MS;
   return true;
 }
-function reserveCoverAssessment(db,claim,now,allowVision=false,allowStorageRetry=false){
+function reserveCoverAssessment(db,claim,now,allowVision=false,allowStorageRetry=false,allowPair=false){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now
     ||!Number.isSafeInteger(job.limits.maxCoverCandidates)||!Number.isSafeInteger(job.used.covers)
@@ -199,7 +199,8 @@ function reserveCoverAssessment(db,claim,now,allowVision=false,allowStorageRetry
   // A new explicit allowance may recover bytes for a previously assessed
   // cover after storage failure or later activation of automatic application.
   const retry=allowStorageRetry?safeMissingCoverChoice(db,s,book):null;
-  const c=retry&&!job.coverAttemptIds.includes(retry.id)?retry:pendingCandidate(s,book,job.coverAttemptIds,allowVision);
+  const c=retry&&!job.coverAttemptIds.includes(retry.id)?retry:pendingCandidate(s,book,job.coverAttemptIds,allowVision)
+    ||(allowPair?primaryUpgradeCandidates(db,s,book).find(x=>!job.coverAttemptIds.includes(x.id)):null);
   if(!c)return null;
   job.coverAttemptIds.push(c.id);job.used.covers++;job.leaseUntil=now+LEASE_MS;
   return {id:c.id,url:c.url,previousHash:c.assessment?.contentHash||c.contentHash||null};
@@ -216,7 +217,7 @@ function finishCoverVision(db,claim,id,contentHash,result,now){
   const book=getLiveBook(db,job);
   return Boolean(book&&recordVision(s,book,id,contentHash,result,now));
 }
-function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null}={}){
+function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null,coverComparison=null}={}){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return {ok:false,status:'stale_job'};
   delete job.lease;delete job.leaseUntil;job.finishedAt=now;
@@ -235,9 +236,10 @@ function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null}={}
     job.result.autoEdition=applySafeEditionChanges(db,store(db),book,now);
     job.revision=bookRevision(book);
   }
+  if(coverComparison)job.result.coverComparison=coverComparison;
   if(preparedCover){
     const book=getLiveBook(db,job);
-    if(book){const change=applyMissingCover(db,store(db),book,preparedCover,now);
+    if(book){const change=preparedCover.comparison?applyCoverUpgrade(db,store(db),book,preparedCover,now):applyMissingCover(db,store(db),book,preparedCover,now);
       if(change){job.result.autoCover=change;job.revision=bookRevision(book);}}
   }
   job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
@@ -265,7 +267,7 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
   return {ok:true,approved:claimIds.length,revision:reviewRevision(job)};
 }
 function createResearchService({settings=readResearchConfig(),loadDb,commit,paused=()=>false,
-  fetchImpl=globalThis.fetch,readPages,coverDownloader=downloadCover,saveCoverBuffer=null,hasCoverAsset=()=>false,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
+  fetchImpl=globalThis.fetch,readPages,coverDownloader=downloadCover,saveCoverBuffer=null,hasCoverAsset=()=>false,readCoverBuffer=()=>null,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
   if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
   let running=false,stopped=false,timer=null,claimRetryMs=1000;
   const enabled=settings.enabled===true&&settings.ai?.length>0&&settings.search?.length>0;
@@ -323,9 +325,9 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});
       // Image downloads have a separate explicit cap and share the same job
       // lease. They are direct guarded downloads, not paid vision requests.
-      const visionEnabled=settings.ai.some(c=>c.visionModels?.length),verifiedBuffers=new Map();
+      const visionEnabled=settings.ai.some(c=>c.visionModels?.length),pairEnabled=settings.ai.some(c=>c.pairVisionModels?.length),verifiedBuffers=new Map();
       for(let i=0;i<(claim.job.limits.maxCoverCandidates||0);i++){
-        const candidate=await commit(db=>stopped||paused()?null:reserveCoverAssessment(db,claim.job,now(),visionEnabled,settings.autoCover===true));
+        const candidate=await commit(db=>stopped||paused()?null:reserveCoverAssessment(db,claim.job,now(),visionEnabled,settings.autoCover===true,pairEnabled));
         if(!candidate)break;
         let assessment,buffer;
         try{buffer=await coverDownloader(candidate.url);assessment=measureCover(buffer);}
@@ -338,7 +340,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
           const currentBook=currentJob?.lease===claim.job.lease&&getLiveBook(currentDb,currentJob);
           const prior=currentBook?coverView(store(currentDb),currentBook)?.candidates.find(c=>c.id===candidate.id):null;
           if(prior?.vision?.contentHash===assessment.contentHash){
-            if(settings.autoCover===true&&prior.visualStatus==='consistent_front'&&!prior.vision.flags.length)
+            if((settings.autoCover===true||pairEnabled)&&prior.visualStatus==='consistent_front'&&!prior.vision.flags.length)
               verifiedBuffers.set(candidate.id,{buffer,hash:assessment.contentHash});
             continue;
           }
@@ -346,7 +348,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
           const vision=await assessVision(claim.book,buffer,coordinator);
           if(vision.ok){
             if(!await commit(db=>finishCoverVision(db,claim.job,candidate.id,assessment.contentHash,vision,now())))break;
-            if(settings.autoCover===true&&vision.value.visualStatus==='consistent_front'&&!vision.value.flags.length)
+            if((settings.autoCover===true||pairEnabled)&&vision.value.visualStatus==='consistent_front'&&!vision.value.flags.length)
               verifiedBuffers.set(candidate.id,{buffer,hash:assessment.contentHash});
           }
         }
@@ -364,9 +366,34 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
           }catch{/* Leave the cover unmodified if local storage fails. */}
         }
       }
+      let coverComparison=null;
+      if(pairEnabled&&verifiedBuffers.size&&!stopped&&!paused()){
+        const db=loadDb(),live=store(db)?.jobs.find(j=>j.id===claim.job.id);
+        const book=live?.lease===claim.job.lease&&getLiveBook(db,live),baseline=upgradeBaseline(book);
+        const choice=baseline&&primaryUpgradeCandidates(db,store(db),book).find(x=>verifiedBuffers.get(x.id)?.hash===x.contentHash);
+        if(choice){
+          let current=null;
+          try{current=readCoverBuffer(baseline.localUrl);}catch{}
+          if(current&&measureCover(current).contentHash===baseline.hash){
+            const result=await compareCoverPair(book,current,verifiedBuffers.get(choice.id).buffer,coordinator);
+            if(result.ok){
+              coverComparison={...result.comparison,candidateId:choice.id};
+              const upgrade=safeUpgradeChoice(db,store(db),book,coverComparison);
+              if(settings.autoCoverUpgrade===true&&upgrade&&typeof saveCoverBuffer==='function'&&!paused()&&!stopped){
+                try{
+                  const localUrl=await saveCoverBuffer(verifiedBuffers.get(choice.id).buffer);
+                  if(hasCoverAsset(localUrl))preparedCover={...upgrade,localUrl,comparison:coverComparison};
+                }catch{}
+              }
+            }
+          }
+        }
+      }
       return await commit(db=>finishJob(db,claim.job,result,now(),{
+        coverComparison,
         autoEdition:settings.autoEdition===true&&!stopped&&!paused(),
-        preparedCover:!stopped&&!paused()&&preparedCover&&hasCoverAsset(preparedCover.localUrl)?preparedCover:null
+        preparedCover:!stopped&&!paused()&&preparedCover&&hasCoverAsset(preparedCover.localUrl)
+          &&(!preparedCover.comparison||hasCoverAsset(preparedCover.baseline.localUrl))?preparedCover:null
       }));
     }catch{
       if(claim){try{await commit(db=>finishJob(db,claim.job,null,now()));}catch{}}
