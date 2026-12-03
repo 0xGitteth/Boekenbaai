@@ -19,7 +19,7 @@ async function main(){
   const job={id:'job',title:book.title,author:book.author,state:'review',limits:{maxSearchRequests:4,maxAiRequests:4},used:{search:2,ai:1},
     reviewRevision:'review',approvedIds:[],result:{sourceCount:1,claims:[{id:'claim',type:'subject',label:'Paarden',scope:'work',sourceUrl:'https://example.org/book'}]}};
   let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],books:[book],jobs:[job]};
-  const request=async(url,body)=>{calls.push({url,body});return body?{ok:true}:info;};
+  const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
   const make=(tag,cls='',text='')=>new Node(tag,cls,text);
   const button=(label,cls)=>{const n=make('button',cls,label);n.type='button';return n;};
   const factory=new Function('make','button','request','document','window','setTimeout','clearTimeout',code.slice(start,end)+'\nreturn mountAIResearchTrial;');
@@ -45,6 +45,16 @@ async function main(){
   assert.ok(resume);assert.equal(resume.disabled,false);
   await resume.fire('click');
   assert.deepEqual(calls.find(c=>c.url.endsWith('/resume')).body,{confirm:true,jobId:'job',revision:'resume-revision'});
+  const batchPreview=all(root).find(n=>n.textContent==='Collectieproef berekenen');
+  await batchPreview.fire('click');
+  const batchGo=all(root).find(n=>n.textContent==='Collectieproef bevestigen');assert.ok(batchGo);
+  await batchGo.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/batch/start')).body,{confirm:true,maxBooks:5,limits:posted.body.limits,revision:'batch-plan'});
+  info={...info,batch:{id:'batch',state:'paused',revision:'batch-revision',counts:{queued:1},totals:posted.body.limits,used:{}}};
+  await ui.refresh();
+  const resumeBatch=all(root).find(n=>n.textContent==='Resterende titels hervatten');assert.ok(resumeBatch);
+  await resumeBatch.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/batch/control')).body,{confirm:true,batchId:'batch',revision:'batch-revision',action:'resume'});
   info={...info,enabled:false};await ui.refresh();assert.equal(go.disabled,true);
   console.log('book AI research UI tests passed');
 }

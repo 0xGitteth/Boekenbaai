@@ -365,6 +365,8 @@ async function main(){
   finishJob(batchRestored,secondBatch.job,{ok:true,claims:[]},now+3);
   const doneBatch=batchView(batchRestored.aiBookResearch);assert.equal(doneBatch.state,'complete');assert.equal(doneBatch.count,2);assert.equal(doneBatch.counts.paused,1);
   assert.equal(collectionPlan(batchRestored,batchInput).books.length,0);
+  // Retain every original batch member and its request accounting after completion.
+  assert.equal(batchRestored.aiBookResearch.jobs.every(j=>j.batchId===doneBatch.id),true);
   const queuedDb=database(),timers=[];let failClaim=false,networkCalls=0;
   const retryService=createResearchService({settings,loadDb:()=>queuedDb,now:()=>now,
     commit:async fn=>{if(failClaim){failClaim=false;throw Error('temporary database lock');}return fn(queuedDb);},

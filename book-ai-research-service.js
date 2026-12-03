@@ -52,6 +52,7 @@ function expire(s,now){
   for(const j of s.jobs)if(j.state==='running'&&(!Number.isSafeInteger(j.leaseUntil)||j.leaseUntil<=now)){
     j.state='interrupted';j.error='interrupted';j.finishedAt=Number.isSafeInteger(j.leaseUntil)?j.leaseUntil:now;delete j.lease;delete j.leaseUntil;
     if(s.batch?.id===j.batchId&&s.batch.state==='running'){s.batch.state='paused';s.batch.reason='interrupted';}
+    settleBatch(s,j,now);
   }
 }
 function limitsFor(input){
@@ -90,7 +91,7 @@ function resumeJob(db,{actorId,jobId,revision,confirm,now}){
   if(!job||resumeRevision(job)!==revision||!getLiveBook(db,job))return {ok:false,status:'stale_job'};
   if(s.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
   if(!canResume(job))return {ok:false,status:'job_limit'};
-  if(job.batchId){const batch=s.batch;if(batch?.id===job.batchId&&['running','paused'].includes(batch.state))return {ok:false,status:'busy'};delete job.batchId;}
+  if(job.batchId){const batch=s.batch;if(batch?.id===job.batchId&&['running','paused'].includes(batch.state))return {ok:false,status:'busy'};job.independentResume=true;}
   job.state='queued';job.resumeCount=(job.resumeCount||0)+1;
   delete job.error;delete job.finishedAt;
   // No allowance is reset or extended.
@@ -108,7 +109,7 @@ function publicJob(job,now,edition=[],covers=null){
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
 function makeRoom(s,count){
   if(s.jobs.length+count<=MAX_JOBS)return true;
-  const protectedIds=new Set(s.batch&&['running','paused'].includes(s.batch.state)?s.batch.jobIds:[]);
+  const protectedIds=new Set(s.batch?.jobIds||[]);
   const removable=s.jobs.filter(j=>!protectedIds.has(j.id)&&(
     ['complete','error','stale','cancelled'].includes(j.state)||
     j.state==='review'&&(j.result?.claims||[]).every(c=>(j.approvedIds||[]).includes(c.id))
@@ -231,7 +232,7 @@ function claimJob(db,now){
   const s=store(db);if(!s)return null;
   expire(s,now);
   if(s.jobs.some(j=>j.state==='running'))return null;
-  const job=s.jobs.find(j=>j.state==='queued'&&(!j.batchId||s.batch?.id===j.batchId&&s.batch.state==='running'));
+  const job=s.jobs.find(j=>j.state==='queued'&&(!j.batchId||j.independentResume===true||s.batch?.id===j.batchId&&s.batch.state==='running'));
   if(!job)return null;
   const book=getLiveBook(db,job);
   if(!book){job.state='stale';job.error='stale_book';job.finishedAt=now;settleBatch(s,job,now);return null;}
