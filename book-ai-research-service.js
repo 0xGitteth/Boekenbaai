@@ -190,15 +190,19 @@ function recordCheckpoint(db,claim,checkpoint,now){
   job.leaseUntil=now+LEASE_MS;
   return true;
 }
-function reserveCoverAssessment(db,claim,now,allowVision=false){
+function reserveCoverAssessment(db,claim,now,allowVision=false,allowStorageRetry=false){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now
     ||!Number.isSafeInteger(job.limits.maxCoverCandidates)||!Number.isSafeInteger(job.used.covers)
     ||job.used.covers>=job.limits.maxCoverCandidates||!Array.isArray(job.coverAttemptIds))return null;
   const book=getLiveBook(db,job);if(!book)return null;
-  const c=pendingCandidate(s,book,job.coverAttemptIds,allowVision);if(!c)return null;
+  // A new explicit allowance may recover bytes for a previously assessed
+  // cover after storage failure or later activation of automatic application.
+  const retry=allowStorageRetry?safeMissingCoverChoice(db,s,book):null;
+  const c=retry&&!job.coverAttemptIds.includes(retry.id)?retry:pendingCandidate(s,book,job.coverAttemptIds,allowVision);
+  if(!c)return null;
   job.coverAttemptIds.push(c.id);job.used.covers++;job.leaseUntil=now+LEASE_MS;
-  return {id:c.id,url:c.url};
+  return {id:c.id,url:c.url,previousHash:c.assessment?.contentHash||c.contentHash||null};
 }
 function finishCoverAssessment(db,claim,id,result,now){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
@@ -325,14 +329,24 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       // lease. They are direct guarded downloads, not paid vision requests.
       const visionEnabled=settings.ai.some(c=>c.visionModels?.length),verifiedBuffers=new Map();
       for(let i=0;i<(claim.job.limits.maxCoverCandidates||0);i++){
-        const candidate=await commit(db=>stopped||paused()?null:reserveCoverAssessment(db,claim.job,now(),visionEnabled));
+        const candidate=await commit(db=>stopped||paused()?null:reserveCoverAssessment(db,claim.job,now(),visionEnabled,settings.autoCover===true));
         if(!candidate)break;
         let assessment,buffer;
         try{buffer=await coverDownloader(candidate.url);assessment=measureCover(buffer);}
         catch{assessment={status:'unavailable'};}
         const saved=await commit(db=>finishCoverAssessment(db,claim.job,candidate.id,assessment,now()));
         if(!saved)break;
-        if(assessment.status==='measured'&&!stopped&&!paused()&&visionEnabled){
+        if(assessment.status==='measured'&&!stopped&&!paused()){
+          // Reuse evidence only if the freshly downloaded bytes match its hash.
+          const currentDb=loadDb(),currentJob=store(currentDb)?.jobs.find(j=>j.id===claim.job.id);
+          const currentBook=currentJob?.lease===claim.job.lease&&getLiveBook(currentDb,currentJob);
+          const prior=currentBook?coverView(store(currentDb),currentBook)?.candidates.find(c=>c.id===candidate.id):null;
+          if(prior?.vision?.contentHash===assessment.contentHash){
+            if(settings.autoCover===true&&prior.visualStatus==='consistent_front'&&!prior.vision.flags.length)
+              verifiedBuffers.set(candidate.id,{buffer,hash:assessment.contentHash});
+            continue;
+          }
+          if(!visionEnabled)continue;
           const vision=await assessVision(claim.book,buffer,coordinator);
           if(vision.ok){
             if(!await commit(db=>finishCoverVision(db,claim.job,candidate.id,assessment.contentHash,vision,now())))break;

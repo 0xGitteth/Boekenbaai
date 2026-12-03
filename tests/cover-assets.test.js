@@ -117,12 +117,12 @@ async function main() {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'boekenbaai-covers-'));
   let server;
   try {
-    let calls=0;
-    const buffered=createCoverAssetStore({directory:path.join(root,'buffered'),downloader:async()=>{calls++;return PNG;}});
+    let bufferDownloads=0;
+    const buffered=createCoverAssetStore({directory:path.join(root,'buffered'),downloader:async()=>{bufferDownloads++;return PNG;}});
     const bufferUrl=await buffered.saveBuffer(PNG);
     assert.equal(bufferUrl,'/api/covers/'+crypto.createHash('sha256').update(PNG).digest('hex')+'.png');
     assert.equal(buffered.hasAsset(bufferUrl),true);
-    assert.equal(calls,0);
+    assert.equal(bufferDownloads,0);
     await assert.rejects(buffered.saveBuffer(TINY),/invalid_cover_dimensions/);
     assert.equal(usableDimensions(TINY),null);
     assert.equal(usableDimensions(TINY_GIF),null);

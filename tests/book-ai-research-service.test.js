@@ -178,21 +178,25 @@ async function main(){
   assert.equal(pendingCandidate(coverDb.aiBookResearch,coverBook,[]).id,chosen.id);
   const missingDb=database(),missingBook=missingDb.books[0];
   recordCheck(missingDb,missingBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,coverUrl:coverOne}},{source:'boekenbase',now:new Date(now)});
-  const local='/api/covers/'+measureCover(fixture).contentHash+'.png';let savedBuffer=null,downloads=0;
+  const local='/api/covers/'+measureCover(fixture).contentHash+'.png';let savedBuffer=null,downloads=0,storageAttempts=0,visualCalls=0;
   const missingService=createResearchService({settings:{...settings,autoCover:true,ai:[{...ai,visionModels:['mock'],visionInputTokenCeiling:10000}]},
     loadDb:()=>missingDb,commit:async fn=>fn(missingDb),now:()=>now,autoSchedule:false,
     fetchImpl:async(url,options)=>{
       if(url.includes('tavily'))return new Response(JSON.stringify({usage:{credits:1},results:[]}));
-      const payload=JSON.parse(options.body);return new Response(JSON.stringify({usage:{total_tokens:500},choices:[{message:{content:JSON.stringify(Array.isArray(payload.messages[1].content)?front:{intent:'description'})}}]}));
+      const payload=JSON.parse(options.body);if(Array.isArray(payload.messages[1].content))visualCalls++;return new Response(JSON.stringify({usage:{total_tokens:500},choices:[{message:{content:JSON.stringify(Array.isArray(payload.messages[1].content)?front:{intent:'description'})}}]}));
     },
-    coverDownloader:async()=>{downloads++;return fixture;},saveCoverBuffer:async buffer=>{savedBuffer=buffer;return local;},
+    coverDownloader:async()=>{downloads++;return fixture;},saveCoverBuffer:async buffer=>{storageAttempts++;if(storageAttempts===1)throw Error('temporary_storage_failure');savedBuffer=buffer;return local;},
     hasCoverAsset:url=>url===local});
   assert.equal((await missingService.start({...body,limits:{...body.limits,maxCoverCandidates:1,maxAiRequests:3}},actor)).ok,true);
   await missingService.runOnce();
-  assert.equal(downloads,1);assert.deepEqual(savedBuffer,fixture);
+  assert.equal(downloads,1);assert.equal(storageAttempts,1);assert.equal(missingBook.coverUrl,undefined);
+  assert.equal(visualCalls,1);
+  assert.equal((await missingService.start({...body,limits:{...body.limits,maxCoverCandidates:1,maxAiRequests:3}},actor)).ok,true);
+  await missingService.runOnce();
+  assert.equal(downloads,2);assert.equal(storageAttempts,2);assert.equal(visualCalls,1);assert.deepEqual(savedBuffer,fixture);
   assert.equal(missingBook.coverUrl,coverOne);assert.equal(missingBook.localCoverUrl,local);
   assert.equal(missingDb.aiBookResearch.autoCoverAudit.length,1);
-  assert.equal(missingDb.aiBookResearch.jobs[0].revision,bookRevision(missingBook));
+  assert.equal(missingDb.aiBookResearch.jobs.at(-1).revision,bookRevision(missingBook));
   const {safeMissingCoverChoice}=require('../book-ai-cover-selection');
   assert.equal(safeMissingCoverChoice(missingDb,missingDb.aiBookResearch,missingBook),null);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
