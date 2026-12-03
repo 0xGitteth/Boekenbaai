@@ -204,6 +204,12 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       formFields.append(group);limits[key]=input;
     }
     const start=button('AI-proef starten','btn btn--primary');start.disabled=true;
+    const benchmarkSelect=make('select');benchmarkSelect.setAttribute('aria-label','AI-model voor benchmark');
+    const benchmarkStart=button('Modelbenchmark starten');benchmarkStart.disabled=true;
+    const benchmarkBox=make('div','bb-review__brave-items');
+    benchmarkBox.append(make('h5','','AI-modellen vergelijken'),
+      make('p','hint','Vergelijk modellen op dezelfde al opgeslagen openbare ISBN-bronnen. Maximaal één AI-verzoek, geen nieuwe zoekopdrachten of wijzigingen aan boekkaarten.'),
+      benchmarkSelect,benchmarkStart);
     const jobs=make('div','bb-review__brave-items');
     const batchPanel=make('div','bb-review__brave-items');
     const batchCount=make('input');batchCount.type='number';batchCount.min='1';batchCount.max='20';batchCount.value='5';batchCount.step='1';
@@ -215,10 +221,10 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     batchPanel.append(make('h5','','Onderzoek meerdere titels'),make('p','hint','Ontbrekende gegevens krijgen voorrang. Eerder onderzochte ongewijzigde edities worden overgeslagen.'),batchLabel,batchPreviewButton,batchPreview);
     batchPanel.hidden=true;
     form.hidden=true;
-    form.append(bookSearch,bookSelect,formFields,make('p','hint','Alle verzoeken tellen mee voor de gekozen maxima. Alleen geverifieerde gratis configuraties worden gebruikt.'),start);
+    form.append(bookSearch,bookSelect,formFields,make('p','hint','Alle verzoeken tellen mee voor de gekozen maxima. Alleen geverifieerde gratis configuraties worden gebruikt.'),start,benchmarkBox);
     panel.append(make('summary','','AI-onderzoeksproef'),notice,feedback,refreshButton,providers,form,batchPanel,batchProgress,jobSearch,jobs);
     parent.append(panel);
-    let data=null,busy=false,poll=null,selectedBook='',batchPlan=null,jobLimit=20;
+    let data=null,busy=false,poll=null,selectedBook='',selectedBenchmark='',batchPlan=null,jobLimit=20;
     const selectedClaims=new Map();
     const statusNames={queued:'Wacht op onderzoek',running:'Onderzoek bezig',review:'Voorstellen beoordelen',
       paused:'Onderzoek gepauzeerd',complete:'Onderzoek afgerond',interrupted:'Onderbroken',stale:'Boekgegevens gewijzigd',error:'Onderzoek mislukt',cancelled:'Geannuleerd'};
@@ -230,6 +236,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     function updateStart(){
       start.disabled=busy||!data?.enabled||active()||!bookSelect.value;
       batchPreviewButton.disabled=busy||!data?.enabled||active();
+      benchmarkStart.disabled=busy||!data?.enabled||active()||!bookSelect.value||!benchmarkSelect.value;
     }
     function selectedLimits(){
       const chosen={};
@@ -280,6 +287,18 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         finally{busy=false;await refresh();}
       });
       batchPreview.append(go);
+    }
+    function renderBenchmarkModels(){
+      selectedBenchmark=benchmarkSelect.value||selectedBenchmark;
+      const models=data?.benchmarkModels||[];
+      const empty=make('option','','Kies een AI-model');empty.value='';
+      benchmarkSelect.replaceChildren(empty);
+      for(const entry of models){
+        const option=make('option','',entry.provider+' · '+entry.model);
+        option.value=JSON.stringify([entry.provider,entry.model]);benchmarkSelect.append(option);
+      }
+      benchmarkSelect.value=models.some(x=>JSON.stringify([x.provider,x.model])===selectedBenchmark)?selectedBenchmark:'';
+      benchmarkBox.hidden=!models.length;
     }
     function renderBooks(){
       selectedBook=bookSelect.value||selectedBook;
@@ -347,6 +366,13 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         item.append(make('h5','',job.title+' — '+job.author),make('p','hint',statusNames[job.state]||job.state),
           make('p','hint','Zoekverzoeken: '+(job.used?.search||0)+' / '+job.limits.maxSearchRequests+
             ' · AI-verzoeken: '+(job.used?.ai||0)+' / '+job.limits.maxAiRequests));
+        if(job.benchmark){
+          item.append(make('p','hint','Modelbenchmark: '+job.benchmark.provider+' · '+job.benchmark.model),
+            make('p','hint','Bronnen: '+job.benchmark.sourceCount+' · Vergelijkcode: '+job.benchmark.evidenceHash.slice(0,12)+' · Geen automatische verwerking.'));
+          const metric=job.result?.benchmarkMetrics?.[0];
+          if(metric)item.append(make('p','hint','Resultaat: '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd.'));
+          if(job.error==='benchmark_evidence_changed')item.append(make('p','hint','De opgeslagen bronnen zijn gewijzigd. Er is geen AI-verzoek uitgevoerd.'));
+        }
         if(job.limits.maxIsbnLookups!==undefined)item.append(make('p','hint','Aanvullende ISBN-bronopvragen: '+(job.used?.isbn||0)+' / '+job.limits.maxIsbnLookups));
         if(job.result)item.append(make('p','hint',(job.result.sourceCount||0)+' bruikbare inhoudelijke bronnen.'));
         if(job.result?.autoKnowledge?.length)item.append(make('p','hint','Automatisch opgeslagen trefwoorden uit gecontroleerde ISBN-bronnen (aanwezig, niet automatisch hoofdthema): '+job.result.autoKnowledge.map(x=>x.label).join(', ')));
@@ -463,7 +489,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         const names=[...(data.providers||[]),...(data.searchProviders||[])].map(p=>p.provider+(p.blocked?' (geblokkeerd)':''));
         providers.replaceChildren(make('p','hint',names.length?'Ingestelde diensten: '+names.join(', '):'Nog geen diensten ingesteld.'));
         form.hidden=!data.enabled;batchPanel.hidden=!data.enabled;batchCount.max=String(data.maxBatch||20);
-        renderBooks();renderJobs();renderBatch();
+        renderBenchmarkModels();renderBooks();renderJobs();renderBatch();
       }catch(error){data=null;form.hidden=true;batchPanel.hidden=true;invalidatePlan();batchProgress.replaceChildren();providers.replaceChildren();jobs.replaceChildren();notice.textContent=error.message||'AI-onderzoeksstatus kon niet worden geladen.';}
       finally{
         busy=false;refreshButton.disabled=false;updateStart();
@@ -484,6 +510,17 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     });
     bookSearch.addEventListener('input',renderBooks);
     bookSelect.addEventListener('change',()=>{selectedBook=bookSelect.value;updateStart();});
+    benchmarkSelect.addEventListener('change',()=>{selectedBenchmark=benchmarkSelect.value;updateStart();});
+    benchmarkStart.addEventListener('click',async()=>{
+      if(busy||!data?.enabled||active())return;
+      const book=(data.books||[]).find(b=>b.id===bookSelect.value);
+      const model=(data.benchmarkModels||[]).find(x=>JSON.stringify([x.provider,x.model])===benchmarkSelect.value);
+      if(!book||!model||!window.confirm('Start één AI-verzoek met '+model.model+' op de opgeslagen bronnen van '+book.title+'? Er worden geen zoekverzoeken uitgevoerd of boekgegevens gewijzigd.'))return;
+      busy=true;updateStart();
+      try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,benchmark:model});feedback.textContent='Modelbenchmark opgeslagen.';}
+      catch(error){feedback.textContent=error.message||'Modelbenchmark starten mislukt.';}
+      finally{busy=false;await refresh();}
+    });
     refreshButton.addEventListener('click',refresh);
     panel.addEventListener('toggle',()=>{if(panel.open)void refresh();else if(poll){clearTimeout(poll);poll=null;}});
     start.addEventListener('click',async()=>{
