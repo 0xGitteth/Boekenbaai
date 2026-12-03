@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade,latestCoverAudits,coverUndoMatches,restoreAutoCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -12,7 +12,8 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
-const BENCHMARK_VERSION=1;
+const BENCHMARK_VERSION=2;
+const BENCHMARK_INPUT_BYTES=3800;
 const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
@@ -21,6 +22,9 @@ const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API
 function readResearchConfig(env=process.env){
   let raw;
   try{raw=JSON.parse(env.BOEKENBAAI_AI_RESEARCH_CONFIG||'{}');}catch{return {enabled:false,ai:[],search:[],error:'invalid_config'};}
+  const analysisInputBytes=raw?.analysisInputBytes??24000;
+  if(!Number.isSafeInteger(analysisInputBytes)||analysisInputBytes<2000||analysisInputBytes>24000)
+    return {enabled:false,ai:[],search:[],error:'invalid_config'};
   const pick=(list,validate)=>{
     if(!Array.isArray(list)||list.length>20)return [];
     const result=[],seen=new Set();
@@ -34,14 +38,14 @@ function readResearchConfig(env=process.env){
     return result;
   };
   const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
-  return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,
+  return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,analysisInputBytes,
     autoKnowledge:env.BOEKENBAAI_AI_AUTO_KNOWLEDGE==='true',autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',autoCoverUpgrade:env.BOEKENBAAI_AI_AUTO_COVER_UPGRADE==='true',error:null};
 }
 function benchmarkModels(settings){
   return (settings.ai||[]).filter(validConfig).flatMap(c=>c.models.map(model=>({provider:c.id,model})));
 }
 function benchmarkEvidence(db,book){
-  const pages=cachedResearchSources(db,book),evidence=prepareEvidence(book,pages);
+  const pages=cachedResearchSources(db,book),evidence=prepareAnalysisEvidence(book,pages,BENCHMARK_INPUT_BYTES);
   if(!evidence.length)return null;
   return {pages,sourceCount:evidence.length,hash:digest([BENCHMARK_VERSION,targetFor(book),evidence.map(e=>[e.id,e.url,e.provider,e.hash,e.scope,e.sourceKind])])};
 }
@@ -582,7 +586,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         const evidence=benchmarkEvidence(loadDb(),claim.book);
         if(benchmark.version!==BENCHMARK_VERSION||evidence?.hash!==benchmark.evidenceHash)
           return await commit(db=>finishJob(db,claim.job,{ok:false,status:'benchmark_evidence_changed'},now()));
-        const analysis=await analyzeBook({book:claim.book,pages:evidence.pages,coordinator});
+        const analysis=await analyzeBook({book:claim.book,pages:evidence.pages,coordinator,maxInputBytes:BENCHMARK_INPUT_BYTES});
         const result={ok:analysis.ok===true,status:analysis.ok?'benchmark_complete':'benchmark_unavailable',
           claims:analysis.ok?analysis.value:[],sourceCount:evidence.sourceCount,analysisProvider:analysis.provider,analysisModel:analysis.model,
           attempts:analysis.attempts||[],benchmarkMetrics:analysis.metrics||[]};
@@ -614,6 +618,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       }
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
         cachedSources:cachedResearchSources(loadDb(),claim.book),
+        maxInputBytes:settings.analysisInputBytes,
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
         resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
         isPaused:()=>stopped||paused(),
