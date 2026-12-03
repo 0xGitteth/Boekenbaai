@@ -5,7 +5,7 @@ const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinato
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
 const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
-const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade}=require('./book-ai-cover-selection');
+const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade,latestCoverAudits,coverUndoMatches,restoreAutoCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
 const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // These existing providers are public/free bibliographic lookups. Sources
@@ -437,6 +437,32 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
   // Do not overwrite any existing catalogue field or teacher correction.
   return {ok:true,approved:claimIds.length,revision:reviewRevision(job)};
 }
+function coverUndoView(db,s,hasCoverAsset){
+  const books=new Map((db.books||[]).map(b=>[b.id,b])),out=[];
+  for(const entry of latestCoverAudits(s)){
+    const book=books.get(entry.bookId);
+    if(!coverUndoMatches(book,entry))continue;
+    out.push({auditId:entry.id,bookId:book.id,title:book.title,author:book.author,isbn:targetFor(book).isbn,
+      revision:bookRevision(book),appliedAt:entry.appliedAt,improved:Boolean(entry.localBefore),
+      canRestore:!entry.localBefore||hasCoverAsset(entry.localBefore)});
+  }
+  return out;
+}
+function undoCover(db,{actorId,input,now,hasCoverAsset}){
+  if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};
+  if(input?.confirm!==true||typeof input.auditId!=='string'||typeof input.revision!=='string')return {ok:false,status:'invalid_request'};
+  const s=store(db);
+  if(s?.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
+  const entry=latestCoverAudits(s).find(x=>x.id===input.auditId);
+  const book=entry&&(db.books||[]).find(b=>b.id===entry.bookId);
+  if(!coverUndoMatches(book,entry)||bookRevision(book)!==input.revision)return {ok:false,status:'stale_cover'};
+  if(entry.localBefore&&!hasCoverAsset(entry.localBefore))return {ok:false,status:'cover_asset_missing'};
+  const beforeRevision=bookRevision(book);
+  if(!restoreAutoCover(book,entry,actorId,now))return {ok:false,status:'stale_cover'};
+  const revision=bookRevision(book);
+  for(const j of s.jobs)if(j.state==='review'&&j.bookId===book.id&&j.identity===entry.identity&&j.revision===beforeRevision)j.revision=revision;
+  return {ok:true,revision};
+}
 function createResearchService({settings=readResearchConfig(),loadDb,commit,paused=()=>false,
   fetchImpl=globalThis.fetch,readPages,coverDownloader=downloadCover,saveCoverBuffer=null,hasCoverAsset=()=>false,readCoverBuffer=()=>null,isbnSources=null,isbnGate=null,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
   if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
@@ -451,7 +477,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     return {enabled,batch:batchView(s),maxBatch:MAX_BATCH,configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
-      books,jobs:(s?.jobs||[]).slice().reverse().map(j=>{
+      books,coverUndo:coverUndoView(db,s,hasCoverAsset),jobs:(s?.jobs||[]).slice().reverse().map(j=>{
         const live=(db.books||[]).find(b=>b.id===j.bookId&&workKey(b)===j.identity);
         return publicJob(j,now(),editionView(s,live),coverView(s,live));
       })};
@@ -633,7 +659,12 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     return commit(db=>paused()?{ok:false,status:'paused'}:approve(db,{actorId,jobId:input?.jobId,
       revision:input?.revision,claimIds:input?.claimIds,confirm:input?.confirm,now:now()}));
   }
-  return {status,start,resume,previewBatch,startBatch,controlBatch,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
+  async function rollbackCover(input,actorId){
+    if(stopped||paused())return {ok:false,status:'paused'};
+    // Restoring an existing local file needs no enabled external provider.
+    return commit(db=>paused()?{ok:false,status:'paused'}:undoCover(db,{actorId,input,now:now(),hasCoverAsset}));
+  }
+  return {status,start,resume,previewBatch,startBatch,controlBatch,approveClaims,rollbackCover,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
 module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,collectionPlan,enqueueCollection,changeBatch,batchView,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveIsbnLookup,finishIsbnLookup,reserveCoverAssessment,finishCoverAssessment,finishCoverVision,finishJob,resumeJob,
   approve,approvedKnowledge,applyStructuredKnowledge,createResearchService};
