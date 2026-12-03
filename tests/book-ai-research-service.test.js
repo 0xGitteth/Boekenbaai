@@ -344,6 +344,34 @@ async function main(){
   assert.equal(upgradeBook.localCoverUrl,local);assert.equal(upgradeDb.aiBookResearch.jobs.at(-1).result.autoCover.improved,true);
   assert.equal(upgradeDb.aiBookResearch.autoCoverAudit[0].localBefore,currentLocal);
   assert.equal(safeUpgradeChoice(upgradeDb,upgradeDb.aiBookResearch,{...upgradeBook,coverUrl:'https://example.org/current.png',localCoverUrl:currentLocal,coverCrop:{x:1}},upgradeDb.aiBookResearch.jobs.at(-1).result.coverComparison),null);
+  // Retain the original asset even after the upgraded book no longer
+  // references it. A rollback is local, revision-bound and admin-only.
+  const {retainedCoverUrls,protectedCover}=require('../book-ai-cover-selection');
+  assert.deepEqual(retainedCoverUrls(upgradeDb),[currentLocal]);
+  const undo=upgradeService.status().coverUndo[0];
+  assert.equal(undo.canRestore,true);
+  const undoInput={confirm:true,auditId:undo.auditId,revision:undo.revision};
+  assert.equal((await upgradeService.rollbackCover(undoInput,'teacher')).status,'forbidden');
+  assert.equal((await upgradeService.rollbackCover({...undoInput,revision:'bad'},actor)).status,'stale_cover');
+  const disabledRollback=createResearchService({settings:{enabled:false},loadDb:()=>upgradeDb,commit:async fn=>fn(upgradeDb),now:()=>now,autoSchedule:false,hasCoverAsset:()=>false});
+  assert.equal((await disabledRollback.rollbackCover(undoInput,actor)).status,'cover_asset_missing');
+  const provenance=structuredClone(upgradeBook.importProvenance);
+  upgradeBook.importProvenance.fieldSources.coverUrl={sourceType:'manual'};
+  assert.equal((await upgradeService.rollbackCover(undoInput,actor)).status,'stale_cover');
+  upgradeBook.importProvenance=provenance;
+  const offlineRollback=createResearchService({settings:{enabled:false},loadDb:()=>upgradeDb,commit:async fn=>fn(upgradeDb),now:()=>now,autoSchedule:false,hasCoverAsset:url=>url===currentLocal});
+  assert.equal((await offlineRollback.rollbackCover(undoInput,actor)).ok,true);
+  assert.equal(upgradeBook.localCoverUrl,currentLocal);
+  assert.equal(upgradeBook.coverUrl,'https://example.org/current.png');
+  assert.equal(protectedCover(upgradeBook),true);
+  assert.deepEqual(retainedCoverUrls(upgradeDb),[]);
+  assert.equal(upgradeDb.aiBookResearch.autoCoverAudit[0].rolledBackBy,actor);
+  assert.equal((await offlineRollback.rollbackCover(undoInput,actor)).status,'stale_cover');
+  assert.equal(offlineRollback.status().coverUndo.length,0);
+  const fillUndo=missingService.status().coverUndo[0];
+  assert.equal((await missingService.rollbackCover({confirm:true,auditId:fillUndo.auditId,revision:fillUndo.revision},actor)).ok,true);
+  assert.equal(missingBook.coverUrl,'');assert.equal(missingBook.localCoverUrl,'');
+  assert.equal(protectedCover(missingBook),true);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const claim=claimJob(stale,now);assert.ok(claim);
   stale.books[0].title='Ander boek';
