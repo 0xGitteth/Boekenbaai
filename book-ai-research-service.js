@@ -1,0 +1,210 @@
+'use strict';
+const {createHash,randomUUID}=require('node:crypto');
+const {workKey}=require('./book-free-metadata');
+const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
+const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
+const {targetFor}=require('./book-research-knowledge');
+const MAX_JOBS=30,LEASE_MS=10*60*1000;
+const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
+  openrouter:'BOEKENBAAI_OPENROUTER_API_KEY',gemini:'BOEKENBAAI_GEMINI_API_KEY',zai:'BOEKENBAAI_ZAI_API_KEY',
+  exa:'BOEKENBAAI_EXA_API_KEY',tavily:'BOEKENBAAI_TAVILY_API_KEY'};
+function readResearchConfig(env=process.env){
+  let raw;
+  try{raw=JSON.parse(env.BOEKENBAAI_AI_RESEARCH_CONFIG||'{}');}catch{return {enabled:false,ai:[],search:[],error:'invalid_config'};}
+  const pick=(list,validate)=>{
+    if(!Array.isArray(list)||list.length>20)return [];
+    const result=[],seen=new Set();
+    for(const c of list){
+      if(!c||!Object.hasOwn(keys,c.id)||seen.has(c.id))continue;
+      seen.add(c.id);
+      // Keys never come from the JSON config or a request body.
+      const candidate={...c,apiKey:env[keys[c.id]]||''};
+      if(validate(candidate))result.push(candidate);
+    }
+    return result;
+  };
+  const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
+  return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,
+    error:null};
+}
+function activeAdmin(db,id){
+  return typeof id==='string'&&Boolean((db.users||[]).find(u=>u.id===id&&u.role==='admin'
+    &&u.active!==false&&u.isActive!==false&&u.disabled!==true&&u.status!=='inactive'));
+}
+function bookRevision(book){
+  return digest([book.id,workKey(book),book.themesCleared===true,book.description,book.manualThemes,
+    book.tags,book.publisher,book.pageCount,book.language,book.publishedYear,book.importProvenance?.fieldSources]);
+}
+function eligible(book){return Boolean(targetFor(book)&&book.themesCleared!==true);}
+function store(db,create=false){
+  if(db.aiBookResearch===undefined&&create)db.aiBookResearch={version:1,jobs:[],knowledge:{}};
+  const s=db.aiBookResearch;
+  if(s===undefined)return null;
+  if(!s||s.version!==1||!Array.isArray(s.jobs)||!s.knowledge||typeof s.knowledge!=='object'||Array.isArray(s.knowledge))
+    throw Error('invalid_research_store');
+  return s;
+}
+function expire(s,now){
+  for(const j of s.jobs)if(j.state==='running'&&(!Number.isSafeInteger(j.leaseUntil)||j.leaseUntil<=now)){
+    j.state='interrupted';j.error='interrupted';delete j.lease;delete j.leaseUntil;j.finishedAt=now;
+  }
+}
+function limitsFor(input){
+  const out={};
+  for(const [key,max] of Object.entries({maxQueries:8,maxPages:12,maxAiRequests:16,maxSearchRequests:16})){
+    if(!Number.isSafeInteger(input?.[key])||input[key]<1||input[key]>max)return null;
+    out[key]=input[key];
+  }
+  return out;
+}
+function publicJob(job,now){
+  const expired=job.state==='running'&&job.leaseUntil<=now;
+  const result=job.result||null;
+  return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
+    state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
+    limits:job.limits,used:job.used,createdAt:job.createdAt,finishedAt:job.finishedAt||null,
+    result,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
+}
+function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
+function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
+  if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};
+  if(confirm!==true||typeof bookId!=='string'||bookId.length>200||typeof revision!=='string'||!limits)
+    return {ok:false,status:'invalid_request'};
+  const book=(db.books||[]).find(b=>b.id===bookId);
+  if(!eligible(book)||bookRevision(book)!==revision)return {ok:false,status:'stale_book'};
+  const s=store(db,true);expire(s,now);
+  if(s.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
+  // Keep the most recent jobs; approved knowledge is separate and retained.
+  if(s.jobs.length>=MAX_JOBS)s.jobs=s.jobs.slice(-(MAX_JOBS-1));
+  const target=targetFor(book);
+  const job={id:randomUUID(),actorId,bookId,identity:workKey(book),revision,title:target.title,author:target.author,
+    isbn:target.isbn,state:'queued',limits,used:{ai:0,search:0},createdAt:now,approvedIds:[]};
+  s.jobs.push(job);
+  return {ok:true,job:publicJob(job,now)};
+}
+function getLiveBook(db,job){
+  const book=(db.books||[]).find(b=>b.id===job.bookId);
+  return activeAdmin(db,job.actorId)&&eligible(book)&&workKey(book)===job.identity
+    &&bookRevision(book)===job.revision?book:null;
+}
+function claimJob(db,now){
+  const s=store(db);if(!s)return null;
+  expire(s,now);
+  if(s.jobs.some(j=>j.state==='running'))return null;
+  const job=s.jobs.find(j=>j.state==='queued');
+  if(!job)return null;
+  const book=getLiveBook(db,job);
+  if(!book){job.state='stale';job.error='stale_book';job.finishedAt=now;return null;}
+  job.state='running';job.lease=randomUUID();job.leaseUntil=now+LEASE_MS;
+  return {job:structuredClone(job),book:structuredClone(book)};
+}
+function reserveForJob(db,claim,kind,purpose,now,run){
+  const job=store(db)?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!getLiveBook(db,job))
+    return {ok:false,status:'stale_job'};
+  const max=kind==='ai'?job.limits.maxAiRequests:job.limits.maxSearchRequests;
+  // Do not let planning consume the final analysis allowance.
+  const ceiling=kind==='ai'&&purpose==='plan'?max-1:max;
+  if(job.used[kind]>=ceiling)return {ok:false,status:'job_limit'};
+  const permit=run();
+  if(permit?.ok){job.used[kind]++;job.leaseUntil=now+LEASE_MS;}
+  return permit;
+}
+function finishJob(db,claim,result,now){
+  const job=store(db)?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return {ok:false,status:'stale_job'};
+  delete job.lease;delete job.leaseUntil;job.finishedAt=now;
+  if(!getLiveBook(db,job)){job.state='stale';job.error='stale_book';return {ok:false,status:'stale_book'};}
+  if(!result||typeof result!=='object'){job.state='error';job.error='research_error';return {ok:false,status:'research_error'};}
+  const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed')
+    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceHash])}));
+  // Durable outputs contain only controlled proposals/diagnostics; no raw
+  // search payload, prompt, source body, provider key or learner data.
+  job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
+    sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims};
+  job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
+  if(!result.ok)job.error=result.status||'research_error';
+  return {ok:true,state:job.state};
+}
+function approvedKnowledge(db,book){
+  if(!eligible(book))return [];
+  const key=digest(workKey(book)),entry=store(db)?.knowledge[key];
+  return entry?.identity===workKey(book)&&Array.isArray(entry.claims)?entry.claims:[];
+}
+function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
+  if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};
+  if(confirm!==true||!Array.isArray(claimIds)||!claimIds.length||claimIds.length>40
+    ||new Set(claimIds).size!==claimIds.length||claimIds.some(x=>typeof x!=='string'||! /^[a-f0-9]{64}$/.test(x)))
+    return {ok:false,status:'invalid_request'};
+  const s=store(db),job=s?.jobs.find(j=>j.id===jobId);
+  if(!job||job.state!=='review'||reviewRevision(job)!==revision||!getLiveBook(db,job))
+    return {ok:false,status:'stale_review'};
+  const prior=new Set(job.approvedIds||[]),byId=new Map(job.result.claims.map(c=>[c.id,c]));
+  if(claimIds.some(id=>prior.has(id)||!byId.has(id)))return {ok:false,status:'invalid_claims'};
+  const key=digest(job.identity),existing=s.knowledge[key]||{identity:job.identity,claims:[]};
+  if(existing.identity!==job.identity||!Array.isArray(existing.claims))return {ok:false,status:'invalid_store'};
+  const merged=new Map(existing.claims.map(c=>[c.id,c]));
+  for(const id of claimIds)merged.set(id,{...byId.get(id),status:'approved',approvedAt:now});
+  if(merged.size>200)return {ok:false,status:'knowledge_limit'};
+  s.knowledge[key]={identity:job.identity,claims:[...merged.values()]};
+  job.approvedIds=[...prior,...claimIds];
+  // Do not overwrite any existing catalogue field or teacher correction.
+  return {ok:true,approved:claimIds.length,revision:reviewRevision(job)};
+}
+function createResearchService({settings=readResearchConfig(),loadDb,commit,paused=()=>false,
+  fetchImpl=globalThis.fetch,readPages,now=Date.now,autoSchedule=true}={}){
+  if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
+  let running=false,stopped=false,timer=null;
+  const enabled=settings.enabled===true&&settings.ai?.length>0&&settings.search?.length>0;
+  function status(){
+    const db=loadDb(),s=store(db),books=[],seen=new Set();
+    for(const b of db.books||[]){
+      if(!eligible(b)||seen.has(workKey(b)))continue;
+      seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
+    }
+    return {enabled,configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
+      searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
+        unit:c.id==='exa'?'microdollars':'credits',blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
+      books,jobs:(s?.jobs||[]).slice().reverse().map(j=>publicJob(j,now()))};
+  }
+  async function start(input,actorId){
+    if(!enabled)return {ok:false,status:'not_configured'};
+    if(stopped||paused())return {ok:false,status:'paused'};
+    const result=await commit(db=>paused()?{ok:false,status:'paused'}:enqueue(db,{actorId,bookId:input?.bookId,
+      revision:input?.revision,confirm:input?.confirm,limits:limitsFor(input?.limits),now:now()}));
+    if(result.ok)schedule();
+    return result;
+  }
+  function schedule(delay=100){
+    if(!enabled||!autoSchedule||stopped||running||timer)return;
+    timer=setTimeout(()=>{timer=null;void runOnce();},delay);timer.unref?.();
+  }
+  async function runOnce(){
+    if(!enabled||stopped||running)return {ok:false,status:'inactive'};
+    if(paused()){schedule(4000);return {ok:false,status:'paused'};}
+    running=true;let claim;
+    try{
+      claim=await commit(db=>paused()?null:claimJob(db,now()));
+      if(!claim)return {ok:false,status:'no_job'};
+      const gate=kind=>(db,run,purpose)=>stopped||paused()?{ok:false,status:'paused'}
+        :reserveForJob(db,claim.job,kind,purpose,now(),run);
+      const coordinator=createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
+      const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
+      const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
+        maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages});
+      return await commit(db=>finishJob(db,claim.job,result,now()));
+    }catch{
+      if(claim){try{await commit(db=>finishJob(db,claim.job,null,now()));}catch{}}
+      return {ok:false,status:'research_error'};
+    }finally{running=false;}
+  }
+  async function approveClaims(input,actorId){
+    if(stopped||paused())return {ok:false,status:'paused'};
+    return commit(db=>paused()?{ok:false,status:'paused'}:approve(db,{actorId,jobId:input?.jobId,
+      revision:input?.revision,claimIds:input?.claimIds,confirm:input?.confirm,now:now()}));
+  }
+  return {status,start,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimeout(timer);timer=null;}};
+}
+module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,finishJob,
+  approve,approvedKnowledge,createResearchService};

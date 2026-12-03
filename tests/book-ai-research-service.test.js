@@ -1,0 +1,60 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {createResearchService,readResearchConfig,approvedKnowledge,bookRevision,enqueue,claimJob,reserveForJob,finishJob}=require('../book-ai-research-service');
+const limits={requestsPerMinute:20,requestsPerDay:40,requestsPerMonth:60,tokensPerMinute:100000,tokensPerDay:200000,tokensPerMonth:500000};
+const ai={id:'groq',enabled:true,freeOnlyVerified:true,quotaAccount:'a',apiKey:'mock-ai',models:['mock'],limits};
+const search={id:'tavily',enabled:true,freeOnlyVerified:true,quotaAccount:'s',apiKey:'mock-search',maxUnitsPerCall:1,limits};
+const settings={enabled:true,ai:[ai],search:[search]};
+const book={id:'book',title:'Testboek',author:'Testauteur',metadataIsbn:'9789048846757',barcode:'PRIVATE-COPY',manualThemes:['Vriendschap'],loans:['private-learner']};
+const actor='admin';const now=Date.UTC(2026,11,3,12);
+const body={bookId:book.id,revision:bookRevision(book),confirm:true,limits:{maxQueries:2,maxPages:3,maxAiRequests:1,maxSearchRequests:2}};
+const database=()=>({books:[structuredClone(book)],users:[{id:actor,role:'admin',active:true},{id:'teacher',role:'teacher'}]});
+async function main(){
+  assert.equal(readResearchConfig({}).enabled,false);
+  const env={BOEKENBAAI_AI_RESEARCH_ENABLED:'true',BOEKENBAAI_AI_RESEARCH_CONFIG:JSON.stringify({ai:[{...ai,apiKey:'ignored'}],search:[search]})};
+  assert.equal(readResearchConfig(env).enabled,false);
+  assert.equal(readResearchConfig({...env,BOEKENBAAI_GROQ_API_KEY:'secret',BOEKENBAAI_TAVILY_API_KEY:'secret'}).enabled,true);
+  let db=database();const calls=[];
+  const service=createResearchService({settings,loadDb:()=>db,commit:async fn=>fn(db),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url,options)=>{
+      const payload=JSON.parse(options.body);calls.push(url);
+      assert.ok(!options.body.includes('PRIVATE-COPY')&&!options.body.includes('private-learner'));
+      if(url.includes('tavily')){
+        assert.equal(db.aiBookResearch.jobs[0].used.search,calls.filter(x=>x.includes('tavily')).length);
+        return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/book'+calls.length,content:'unverified'}]}));
+      }
+      assert.equal(db.aiBookResearch.jobs[0].used.ai,1);
+      assert.ok(!options.body.includes('unverified'));
+      const claims={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'paarden'}]};
+      return new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify(claims)}}]}));
+    },readPages:async(input,target)=>[{title:target.title,author:target.author,isbn:target.isbn,confidence:'isbn',
+      sourceUrl:input.pages[0].url,description:'Het verhaal gaat over paarden en vriendschap.',tags:['Horses']}]});
+  assert.equal((await service.start(body,'teacher')).status,'forbidden');
+  assert.equal((await service.start({...body,revision:'wrong'},actor)).status,'stale_book');
+  assert.equal((await service.start(body,actor)).ok,true);
+  assert.equal((await service.start(body,actor)).status,'busy');
+  assert.equal(calls.length,0);
+  assert.equal((await service.runOnce()).state,'review');
+  assert.equal(calls.filter(x=>x.includes('groq')).length,1);assert.equal(calls.filter(x=>x.includes('tavily')).length,2);
+  const status=service.status(),job=status.jobs[0];
+  assert.equal(job.state,'review');assert.equal(job.result.claims.length,1);
+  assert.ok(!JSON.stringify(status).includes('mock-ai'));assert.ok(!JSON.stringify(status).includes('private-learner'));
+  assert.ok(!JSON.stringify(db.aiBookResearch).includes('Het verhaal gaat over'));
+  assert.equal((await service.approveClaims({jobId:job.id,revision:'bad',claimIds:[job.result.claims[0].id],confirm:true},actor)).status,'stale_review');
+  assert.equal((await service.approveClaims({jobId:job.id,revision:job.reviewRevision,claimIds:[job.result.claims[0].id],confirm:true},actor)).ok,true);
+  assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
+  db=JSON.parse(JSON.stringify(db));assert.equal(approvedKnowledge(db,db.books[0])[0].status,'approved');
+  assert.equal(approvedKnowledge(db,{...db.books[0],themesCleared:true}).length,0);
+  assert.equal(approvedKnowledge(db,{...db.books[0],metadataIsbn:'9789048863228'}).length,0);
+  const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
+  const claim=claimJob(stale,now);assert.ok(claim);
+  stale.books[0].title='Ander boek';
+  assert.equal(reserveForJob(stale,claim.job,'search','',now,()=>{throw Error('unexpected reserve');}).status,'stale_job');
+  assert.equal(finishJob(stale,claim.job,{ok:true,claims:[]},now).status,'stale_book');
+  const interrupted=database();enqueue(interrupted,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
+  const old=claimJob(interrupted,now);assert.ok(old);
+  const restored=JSON.parse(JSON.stringify(interrupted));
+  assert.equal(claimJob(restored,now+11*60*1000),null);assert.equal(restored.aiBookResearch.jobs[0].state,'interrupted');
+  console.log('book AI research service tests passed');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

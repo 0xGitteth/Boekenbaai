@@ -97,12 +97,12 @@ async function boundedJson(response,max=1000000){
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   }finally{try{await reader.cancel();}catch{}}
 }
-function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=20000}={}){
+function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=20000,reserveGate=(_db,run)=>run()}={}){
   if(typeof commit!=='function')throw Error('durable_commit_required');
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
   // commit must atomically lock/read/write the database and return only
   // after persistence; use the existing database-write coordinator.
-  async function ask({system,input,maxOutputTokens=1000,validate}={}){
+  async function ask({system,input,maxOutputTokens=1000,validate,purpose='analysis'}={}){
     if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
       ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
     // Conservative byte-based input reservation plus protocol overhead.
@@ -115,7 +115,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
       if(!validConfig(c))continue;
       for(const model of c.models){
         let permit;
-        try{permit=await commit(db=>reserve(db,c,{tokens,now:now()}));}
+        try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens,now:now()}),purpose));}
         catch{return {ok:false,status:'ledger_unavailable',attempts};}
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));

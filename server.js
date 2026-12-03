@@ -20,6 +20,7 @@ const { createBraveWorker } = require('./book-brave-worker');
 const {createEnrichmentSources}=require('./book-enrichment-sources');
 const {createSourceGate}=require('./book-enrichment-source-gate');
 const {createCollectionWorker}=require('./book-enrichment-collection-worker');
+const {createResearchService}=require('./book-ai-research-service');
 const {startRun,cancelRun,pauseRun,resumeRun,runStatus,applyRun}=require('./book-enrichment-collection');
 const {report:enrichmentReport,details:enrichmentDetails}=require('./book-enrichment-report');
 const {comparison,compareEdition,applyComparison}=require('./book-enrichment-comparison');
@@ -197,6 +198,15 @@ const collectionWorker=createCollectionWorker({
       read:()=>loadDb(),mutate:db=>{outcome=apply(db);return db;}});
     return outcome;
   },
+});
+const aiResearchService=createResearchService({
+  loadDb:()=>loadDb(),paused:collectionPaused,
+  commit:async apply=>{
+    let outcome;
+    await mutateJsonLockedAsync({lockPath:DATA_PATH,filePath:DATA_PATH,waitMs:5000,
+      read:()=>loadDb(),mutate:db=>{outcome=apply(db);return db;}});
+    return outcome;
+  }
 });
 const braveWorker = createBraveWorker({
   apiKey: process.env.BOEKENBAAI_BRAVE_API_KEY || '',
@@ -5621,6 +5631,21 @@ async function handleApi(req, res, requestUrl) {
 
     // Persistent Brave plan and approval, admin-only and budget checked at
     // the exact database commit boundary. No API request occurs on approval.
+    const aiResearchRoot='/api/admin/book-enrichment/ai';
+    if(requestUrl.pathname===aiResearchRoot&&req.method==='GET'){
+      if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
+      return sendJson(res,200,aiResearchService.status());
+    }
+    if([aiResearchRoot+'/start',aiResearchRoot+'/approve'].includes(requestUrl.pathname)&&req.method==='POST'){
+      if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
+      if(!authSecurityForPin.isSameOriginMutation(req,
+        authSecurityForPin.getExpectedOrigin(req,process.env.BOEKENBAAI_PUBLIC_URL||'')))
+        return sendJson(res,403,{message:'Ongeldige aanvraagherkomst.'});
+      const body=await parseBody(req,10000);
+      const result=requestUrl.pathname.endsWith('/start')?await aiResearchService.start(body,user.id)
+        :await aiResearchService.approveClaims(body,user.id);
+      return sendJson(res,result.ok?200:result.status==='forbidden'?403:409,result);
+    }
     const reportRoot='/api/admin/book-enrichment/report';
     if(requestUrl.pathname===reportRoot&&req.method==='GET'){
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
@@ -10289,6 +10314,8 @@ server.listen(PORT, () => {
     resumeMetadata.unref?.();
     const resumeCollection = setTimeout(() => collectionWorker.schedule(), 14000);
     resumeCollection.unref?.();
+    const resumeAIResearch=setTimeout(()=>aiResearchService.schedule(),20000);
+    resumeAIResearch.unref?.();
     const resumeBrave = setTimeout(() => braveWorker.schedule(500), 18000);
     resumeBrave.unref?.();
     // Recheck durable leases after a crash or a parallel instance exits.
@@ -10310,6 +10337,7 @@ function gracefulShutdown(signal) {
   freeMetadataWorker.stop();
   braveWorker.stop();
   collectionWorker.stop();
+  aiResearchService.stop();
   console.log(`Ontvangen signaal ${signal}, server wordt afgesloten...`);
   // Stop starting new recipients; finish an in-flight bridge request before
   // exiting. Outbound fetch is not covered by server.close().
