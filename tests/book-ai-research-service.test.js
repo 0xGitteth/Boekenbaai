@@ -91,6 +91,38 @@ async function main(){
   assert.equal(legacyView.find(x=>x.field==='publishedYear').status,'source_conflict');
   assert.equal(legacyView.find(x=>x.field==='publishedYear').values.length,0);
   assert.equal(legacyBook.pageCount,undefined);
+  const coverDb=database(),coverBook=coverDb.books[0];
+  const {coverView,measureCover,protectedCover}=require('../book-ai-cover-selection');
+  const coverOne='https://example.org/front-a.png',coverTwo='https://example.org/front-b.png';
+  recordCheck(coverDb,coverBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,coverUrl:coverOne}},{source:'boekenbase',now:new Date(now)});
+  recordCheck(coverDb,coverBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,coverUrl:coverTwo}},{source:'google_books',now:new Date(now)});
+  // Use the canonical valid fixture from the existing cover validation tests.
+  const fixtureText=require('node:fs').readFileSync(require('node:path').join(__dirname,'cover-assets.test.js'),'utf8');
+  const fixture=Buffer.from(fixtureText.match(/const PNG = Buffer\.from\(\s*'([^']+)'/)[1],'base64');
+  assert.equal(measureCover(fixture).status,'measured');
+  assert.equal(measureCover(Buffer.from('not image')).status,'invalid');
+  assert.equal(protectedCover({...book,coverCrop:{x:1}}),true);
+  assert.equal(protectedCover({...book,importProvenance:{fieldSources:{coverUrl:{sourceType:'manual'}}}}),true);
+  const coverDownloads=[];
+  const coverService=createResearchService({settings,loadDb:()=>coverDb,commit:async fn=>fn(coverDb),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url)=>url.includes('tavily')?new Response(JSON.stringify({usage:{credits:1},results:[]})):
+      new Response(JSON.stringify({usage:{total_tokens:20},choices:[{message:{content:'{"claims":[]}'}}]})),
+    coverDownloader:async url=>{
+      coverDownloads.push(url);
+      assert.equal(coverDb.aiBookResearch.jobs[0].used.covers,coverDownloads.length);
+      return fixture;
+    }});
+  assert.equal((await coverService.start({...body,limits:{...body.limits,maxCoverCandidates:2}},actor)).ok,true);
+  await coverService.runOnce();
+  assert.deepEqual(coverDownloads,[coverOne,coverTwo]);
+  const covers=coverView(coverDb.aiBookResearch,coverBook);
+  assert.equal(covers.candidates.length,2);
+  assert.equal(covers.candidates.filter(x=>x.qualityRank).length,1);
+  assert.equal(covers.candidates.filter(x=>x.duplicate).length,1);
+  assert.equal(coverBook.coverUrl,undefined,'never auto-replace an unverified visual candidate');
+  assert.equal(covers.candidates[0].visualStatus,'unverified');
+  assert.ok(!JSON.stringify(coverDb.aiBookResearch).includes(fixture.toString('base64')));
+  assert.equal(coverService.status().jobs[0].used.covers,2);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const claim=claimJob(stale,now);assert.ok(claim);
   stale.books[0].title='Ander boek';

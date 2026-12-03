@@ -5,6 +5,8 @@ const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinato
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
 const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView}=require('./book-ai-edition-evidence');
+const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,pendingCandidate,recordAssessment,coverView}=require('./book-ai-cover-selection');
+const {downloadCover}=require('./lib/cover-assets');
 const MAX_JOBS=30,LEASE_MS=10*60*1000;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
@@ -57,6 +59,10 @@ function limitsFor(input){
     if(!Number.isSafeInteger(input?.[key])||input[key]<1||input[key]>max)return null;
     out[key]=input[key];
   }
+  if(input?.maxCoverCandidates!==undefined){
+    if(!Number.isSafeInteger(input.maxCoverCandidates)||input.maxCoverCandidates<0||input.maxCoverCandidates>8)return null;
+    out.maxCoverCandidates=input.maxCoverCandidates;
+  }
   return out;
 }
 function resumeRevision(job){
@@ -88,14 +94,14 @@ function resumeJob(db,{actorId,jobId,revision,confirm,now}){
   // No allowance is reset or extended.
   return {ok:true,job:publicJob(job,now)};
 }
-function publicJob(job,now,edition=[]){
+function publicJob(job,now,edition=[],covers=null){
   const expired=job.state==='running'&&job.leaseUntil<=now;
   const result=job.result||null;
   const view=expired?{...job,state:'interrupted',finishedAt:job.leaseUntil}:job;
   return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
     state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
     limits:job.limits,used:job.used,createdAt:job.createdAt,finishedAt:job.finishedAt||null,
-    result,checkpoint:job.checkpoint||null,edition,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
+    result,checkpoint:job.checkpoint||null,edition,covers,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
 }
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
 function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
@@ -110,10 +116,11 @@ function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
   if(s.jobs.length>=MAX_JOBS)s.jobs=s.jobs.slice(-(MAX_JOBS-1));
   const target=targetFor(book);
   const job={id:randomUUID(),actorId,bookId,identity:workKey(book),revision,title:target.title,author:target.author,
-    isbn:target.isbn,state:'queued',limits,used:{ai:0,search:0,pages:0},pageAttemptKeys:[],createdAt:now,approvedIds:[]};
+    isbn:target.isbn,state:'queued',limits,used:{ai:0,search:0,pages:0,covers:0},pageAttemptKeys:[],coverAttemptIds:[],createdAt:now,approvedIds:[]};
   importExistingEditionEvidence(db,s,book,now);
+  importCoverCandidates(db,s,book,now);
   s.jobs.push(job);
-  return {ok:true,job:publicJob(job,now,editionView(s,book))};
+  return {ok:true,job:publicJob(job,now,editionView(s,book),coverView(s,book))};
 }
 function getLiveBook(db,job){
   const book=(db.books||[]).find(b=>b.id===job.bookId);
@@ -176,10 +183,28 @@ function recordCheckpoint(db,claim,checkpoint,now){
   // URLs, completed/started intent progress and exact edition observations.
   importExistingEditionEvidence(db,s,book,now);
   mergeEditionObservations(s,book,collectEditionObservations(book,checkpoint.pages),now);
+  importCoverCandidates(db,s,book,now);
+  mergeCoverCandidates(s,book,pageCoverCandidates(book,checkpoint.pages),now);
   job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pageAttempts,
     completedSearches:Number.isSafeInteger(checkpoint.completedSearches)?checkpoint.completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};
   job.leaseUntil=now+LEASE_MS;
   return true;
+}
+function reserveCoverAssessment(db,claim,now){
+  const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now
+    ||!Number.isSafeInteger(job.limits.maxCoverCandidates)||!Number.isSafeInteger(job.used.covers)
+    ||job.used.covers>=job.limits.maxCoverCandidates||!Array.isArray(job.coverAttemptIds))return null;
+  const book=getLiveBook(db,job);if(!book)return null;
+  const c=pendingCandidate(s,book,job.coverAttemptIds);if(!c)return null;
+  job.coverAttemptIds.push(c.id);job.used.covers++;job.leaseUntil=now+LEASE_MS;
+  return {id:c.id,url:c.url};
+}
+function finishCoverAssessment(db,claim,id,result,now){
+  const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!job.coverAttemptIds?.includes(id))return false;
+  const book=getLiveBook(db,job);if(!book)return false;
+  return recordAssessment(s,book,id,result,now);
 }
 function finishJob(db,claim,result,now){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
@@ -223,7 +248,7 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
   return {ok:true,approved:claimIds.length,revision:reviewRevision(job)};
 }
 function createResearchService({settings=readResearchConfig(),loadDb,commit,paused=()=>false,
-  fetchImpl=globalThis.fetch,readPages,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
+  fetchImpl=globalThis.fetch,readPages,coverDownloader=downloadCover,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
   if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
   let running=false,stopped=false,timer=null,claimRetryMs=1000;
   const enabled=settings.enabled===true&&settings.ai?.length>0&&settings.search?.length>0;
@@ -238,7 +263,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         unit:c.id==='exa'?'microdollars':'credits',blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
       books,jobs:(s?.jobs||[]).slice().reverse().map(j=>{
         const live=(db.books||[]).find(b=>b.id===j.bookId&&workKey(b)===j.identity);
-        return publicJob(j,now(),editionView(s,live));
+        return publicJob(j,now(),editionView(s,live),coverView(s,live));
       })};
   }
   async function start(input,actorId){
@@ -278,6 +303,17 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
         reservePage:(url,revalidating)=>commit(db=>!stopped&&!paused()&&reservePageAttempt(db,claim.job,url,revalidating,now())),
         onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});
+      // Image downloads have a separate explicit cap and share the same job
+      // lease. They are direct guarded downloads, not paid vision requests.
+      for(let i=0;i<(claim.job.limits.maxCoverCandidates||0);i++){
+        const candidate=await commit(db=>stopped||paused()?null:reserveCoverAssessment(db,claim.job,now()));
+        if(!candidate)break;
+        let assessment;
+        try{assessment=measureCover(await coverDownloader(candidate.url));}
+        catch{assessment={status:'unavailable'};}
+        const saved=await commit(db=>finishCoverAssessment(db,claim.job,candidate.id,assessment,now()));
+        if(!saved)break;
+      }
       return await commit(db=>finishJob(db,claim.job,result,now()));
     }catch{
       if(claim){try{await commit(db=>finishJob(db,claim.job,null,now()));}catch{}}
@@ -297,5 +333,5 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   }
   return {status,start,resume,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
-module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,finishJob,resumeJob,
+module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveCoverAssessment,finishCoverAssessment,finishJob,resumeJob,
   approve,approvedKnowledge,createResearchService};

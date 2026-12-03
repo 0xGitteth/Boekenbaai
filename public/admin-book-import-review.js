@@ -195,9 +195,10 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       ['maxQueries','Maximaal aantal zoekrichtingen',3,8],
       ['maxSearchRequests','Maximaal aantal zoekverzoeken (inclusief wisselen van dienst)',4,16],
       ['maxAiRequests','Maximaal aantal AI-verzoeken (inclusief planning)',4,16],
-      ['maxPages','Maximaal aantal bronpagina’s',6,12]
+      ['maxPages','Maximaal aantal bronpogingen',6,12],
+      ['maxCoverCandidates','Maximaal aantal omslagbestanden beoordelen (0 = uit)',3,8]
     ]){
-      const input=make('input');input.type='number';input.min='1';input.max=String(max);input.step='1';input.value=String(value);
+      const input=make('input');input.type='number';input.min=key==='maxCoverCandidates'?'0':'1';input.max=String(max);input.step='1';input.value=String(value);
       const group=make('label','hint');group.append(make('span','',label),input);
       formFields.append(group);limits[key]=input;
     }
@@ -263,6 +264,20 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
               }
             }
             detail.append(line);
+          }
+          item.append(detail);
+        }
+        if(job.covers?.candidates?.length){
+          const detail=make('div','bb-review__brave-items');
+          detail.append(make('h6','','Omslagkandidaten'),
+            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Rangschikking op gemeten resolutie, niet op bevestigde visuele editie. Er wordt nog niets vervangen.'),
+            make('p','hint','Bestanden beoordeeld: '+(job.used?.covers||0)+' / '+(job.limits.maxCoverCandidates||0)));
+          for(const candidate of job.covers.candidates){
+            const measured=candidate.assessment?.status==='measured',m=candidate.assessment;
+            const label=candidate.current?'Huidige omslag':candidate.duplicate?'Dubbel bestand':candidate.qualityRank?'Resolutierang '+candidate.qualityRank:'Kandidaat';
+            const row=make('p','hint',label+' · '+(measured?m.width+' × '+m.height+' pixels':m?.status==='invalid'?'Ongeldig of te klein':m?.status==='unavailable'?'Niet bereikbaar':'Nog niet gemeten')+' · Visuele identiteit onbevestigd · ');
+            const link=sourceLink({sourceUrl:candidate.url});if(link)row.append(link);
+            detail.append(row);
           }
           item.append(detail);
         }
@@ -343,11 +358,11 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       const chosen={};
       for(const [key,input] of Object.entries(limits)){
         const n=Number(input.value);
-        if(!Number.isInteger(n)||n<1||n>Number(input.max)){feedback.textContent='Controleer de opgegeven maxima.';return;}
+        if(!Number.isInteger(n)||n<Number(input.min)||n>Number(input.max)){feedback.textContent='Controleer de opgegeven maxima.';return;}
         chosen[key]=n;
       }
       if(!window.confirm('Start onderzoek naar '+book.title+' met maximaal '+chosen.maxSearchRequests+
-        ' zoekverzoeken en '+chosen.maxAiRequests+' AI-verzoeken? Alleen gratis ingestelde diensten zijn toegestaan.'))return;
+        ' zoekverzoeken, '+chosen.maxAiRequests+' AI-verzoeken en '+chosen.maxCoverCandidates+' omslagbestanden? Alleen gratis ingestelde diensten zijn toegestaan.'))return;
       busy=true;updateStart();
       try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,limits:chosen});feedback.textContent='Onderzoeksopdracht opgeslagen.';}
       catch(error){feedback.textContent=error.message||'Onderzoek starten mislukt.';}
