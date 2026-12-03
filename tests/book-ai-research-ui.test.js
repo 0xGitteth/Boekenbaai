@@ -32,7 +32,7 @@ async function main(){
   const go=all(root).find(n=>n.textContent==='AI-proef starten');assert.equal(go.disabled,false);
   await go.fire('click');
   const posted=calls.find(c=>c.url.endsWith('/start'));
-  assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:3,maxSearchRequests:4,maxAiRequests:4,maxPages:6,maxCoverCandidates:3}});
+  assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:3,maxSearchRequests:4,maxAiRequests:4,maxPages:6,maxCoverCandidates:3,maxIsbnLookups:4}});
   const check=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
   const approve=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
   assert.equal(approve.disabled,true);check.checked=true;await check.fire('change');assert.equal(approve.disabled,false);

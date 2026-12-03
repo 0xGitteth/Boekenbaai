@@ -419,6 +419,21 @@ async function main(){
   assert.equal(pauseSearches,1);assert.equal(pausePages,1);assert.equal(pauseAnalyses,1);
   assert.equal(pauseDb.aiBookResearch.jobs[0].used.search,1);
   assert.deepEqual(pauseDb.aiBookResearch.jobs[0].checkpoint.pendingUrls,[]);
+  // New ISBN probes share the existing source gate and the durable job cap.
+  const isbnDb=database(),isbnBook=isbnDb.books[0],probes=[];
+  recordCheck(isbnDb,isbnBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,tags:['Horses']}},{source:'boekenbase',now:new Date(now)});
+  const isbnService=createResearchService({settings:{...settings,autoEdition:true},loadDb:()=>isbnDb,commit:async fn=>fn(isbnDb),now:()=>now,autoSchedule:false,
+    isbnSources:{list:()=>['boekenbase','bureau_isbn','easycb','google_books','open_library'].map(id=>({id,enabled:true})),
+      probe:async(source,b)=>{probes.push(source);assert.equal(isbnDb.aiBookResearch.jobs[0].used.isbn,probes.length);assert.equal(b.metadataIsbn,book.metadataIsbn);
+        return {status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:300,tags:['Horses']}};}},
+    isbnGate:{claim:()=>({ok:true,finish:()=>{}})},
+    fetchImpl:async(url)=>url.includes('tavily')?new Response(JSON.stringify({usage:{credits:1},results:[]})):
+      new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify({claims:[]})}}]}))});
+  assert.equal((await isbnService.start({...body,limits:{...body.limits,maxIsbnLookups:2}},actor)).ok,true);
+  assert.equal((await isbnService.runOnce()).state,'review');
+  assert.deepEqual(probes,['bureau_isbn','easycb']);assert.equal(isbnBook.pageCount,300);
+  assert.equal(isbnService.status().jobs[0].isbnAttempts.length,2);
+  assert.equal(isbnService.status().jobs[0].used.isbn,2);
   const batchDb=database();
   batchDb.books.push({...structuredClone(book),id:'book2',title:'Ander boek',metadataIsbn:'9789048863228'}, {...structuredClone(book),id:'hidden',title:'Verborgen',catalogHidden:true});
   const {collectionPlan,enqueueCollection,changeBatch,batchView}=require('../book-ai-research-service');

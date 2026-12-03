@@ -201,7 +201,7 @@ const collectionWorker=createCollectionWorker({
   },
 });
 const aiResearchService=createResearchService({
-  loadDb:()=>loadDb(),paused:collectionPaused,saveCoverBuffer:coverAssets.saveBuffer,hasCoverAsset:coverAssets.hasAsset,readCoverBuffer:coverAssets.readBuffer,
+  loadDb:()=>loadDb(),paused:collectionPaused,saveCoverBuffer:coverAssets.saveBuffer,hasCoverAsset:coverAssets.hasAsset,readCoverBuffer:coverAssets.readBuffer,isbnSources:enrichmentSources,isbnGate:enrichmentSourceGate,
   commit:async apply=>{
     let outcome;
     await mutateJsonLockedAsync({lockPath:DATA_PATH,filePath:DATA_PATH,waitMs:5000,

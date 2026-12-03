@@ -196,9 +196,10 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       ['maxSearchRequests','Maximaal aantal zoekverzoeken (inclusief wisselen van dienst)',4,16],
       ['maxAiRequests','Maximaal aantal AI-verzoeken (inclusief planning)',4,16],
       ['maxPages','Maximaal aantal bronpogingen',6,12],
-      ['maxCoverCandidates','Maximaal aantal omslagbestanden beoordelen (0 = uit)',3,8]
+      ['maxCoverCandidates','Maximaal aantal omslagbestanden beoordelen (0 = uit)',3,8],
+      ['maxIsbnLookups','Maximaal aantal aanvullende gratis ISBN-bronopvragen (0 = uit)',4,4]
     ]){
-      const input=make('input');input.type='number';input.min=key==='maxCoverCandidates'?'0':'1';input.max=String(max);input.step='1';input.value=String(value);
+      const input=make('input');input.type='number';input.min=['maxCoverCandidates','maxIsbnLookups'].includes(key)?'0':'1';input.max=String(max);input.step='1';input.value=String(value);
       const group=make('label','hint');group.append(make('span','',label),input);
       formFields.append(group);limits[key]=input;
     }
@@ -247,7 +248,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       const c=b.counts||{},used=b.used||{},totals=b.totals||{};
       batchProgress.append(make('h5','',names[b.state]||b.state),
         make('p','hint',(c.review||0)+' te beoordelen · '+(c.complete||0)+' afgerond · '+(c.queued||0)+' wachtend · '+(c.running||0)+' bezig · '+((c.paused||0)+(c.interrupted||0)+(c.error||0)+(c.stale||0))+' onderbroken of afwijkend · '+(c.cancelled||0)+' geannuleerd'),
-        make('p','hint','Gebruikt: '+(used.search||0)+' / '+(totals.maxSearchRequests||0)+' zoekverzoeken, '+(used.ai||0)+' / '+(totals.maxAiRequests||0)+' AI-verzoeken, '+(used.pages||0)+' / '+(totals.maxPages||0)+' bronpogingen, '+(used.covers||0)+' / '+(totals.maxCoverCandidates||0)+' omslagbestanden'));
+        make('p','hint','Gebruikt: '+(used.search||0)+' / '+(totals.maxSearchRequests||0)+' zoekverzoeken, '+(used.ai||0)+' / '+(totals.maxAiRequests||0)+' AI-verzoeken, '+(used.pages||0)+' / '+(totals.maxPages||0)+' bronpogingen, '+(used.covers||0)+' / '+(totals.maxCoverCandidates||0)+' omslagbestanden, '+(used.isbn||0)+' / '+(totals.maxIsbnLookups||0)+' ISBN-bronopvragen'));
       const control=(action,label,question)=>{
         const btn=button(label);btn.disabled=!data?.enabled;
         btn.addEventListener('click',async()=>{
@@ -267,7 +268,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       batchPreview.replaceChildren();const plan=batchPlan;if(!plan)return;
       if(!plan.books?.length){batchPreview.append(make('p','hint','Geen nieuwe geschikte titels.'));return;}
       const totals=plan.totals;
-      batchPreview.append(make('p','hint',plan.books.length+' titels · maximaal '+totals.maxSearchRequests+' zoekverzoeken, '+totals.maxAiRequests+' AI-verzoeken, '+totals.maxPages+' bronpogingen en '+(totals.maxCoverCandidates||0)+' omslagbestanden in totaal.'));
+      batchPreview.append(make('p','hint',plan.books.length+' titels · maximaal '+totals.maxSearchRequests+' zoekverzoeken, '+totals.maxAiRequests+' AI-verzoeken, '+totals.maxPages+' bronpogingen en '+(totals.maxCoverCandidates||0)+' omslagbestanden en '+(totals.maxIsbnLookups||0)+' aanvullende ISBN-bronopvragen in totaal.'));
       const titles=make('ul');for(const b of plan.books)titles.append(make('li','',b.title+' — '+b.author));
       batchPreview.append(titles,make('p','hint',(plan.remaining||0)+' overige titels buiten deze reeks.'));
       const go=button('Collectieproef bevestigen','btn btn--primary');
@@ -322,6 +323,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         item.append(make('h5','',job.title+' — '+job.author),make('p','hint',statusNames[job.state]||job.state),
           make('p','hint','Zoekverzoeken: '+(job.used?.search||0)+' / '+job.limits.maxSearchRequests+
             ' · AI-verzoeken: '+(job.used?.ai||0)+' / '+job.limits.maxAiRequests));
+        if(job.limits.maxIsbnLookups!==undefined)item.append(make('p','hint','Aanvullende ISBN-bronopvragen: '+(job.used?.isbn||0)+' / '+job.limits.maxIsbnLookups));
         if(job.result)item.append(make('p','hint',(job.result.sourceCount||0)+' bruikbare inhoudelijke bronnen.'));
         if(job.result?.autoKnowledge?.length)item.append(make('p','hint','Automatisch opgeslagen trefwoorden uit gecontroleerde ISBN-bronnen (aanwezig, niet automatisch hoofdthema): '+job.result.autoKnowledge.map(x=>x.label).join(', ')));
         for(const change of job.result?.autoEdition||[])item.append(make('p','hint','Automatisch aangevuld: '+({pageCount:'paginatal',publisher:'uitgever',publishedYear:'uitgavejaar',language:'taal'}[change.field]||change.field)+' = '+change.after));
@@ -466,7 +468,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       if(!book)return;
       const chosen=selectedLimits();if(!chosen)return;
       if(!window.confirm('Start onderzoek naar '+book.title+' met maximaal '+chosen.maxSearchRequests+
-        ' zoekverzoeken, '+chosen.maxAiRequests+' AI-verzoeken en '+chosen.maxCoverCandidates+' omslagbestanden? Alleen gratis ingestelde diensten zijn toegestaan.'))return;
+        ' zoekverzoeken, '+chosen.maxAiRequests+' AI-verzoeken en '+chosen.maxCoverCandidates+' omslagbestanden en '+chosen.maxIsbnLookups+' aanvullende ISBN-bronopvragen? Alleen gratis ingestelde diensten zijn toegestaan.'))return;
       busy=true;updateStart();
       try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,limits:chosen});feedback.textContent='Onderzoeksopdracht opgeslagen.';}
       catch(error){feedback.textContent=error.message||'Onderzoek starten mislukt.';}

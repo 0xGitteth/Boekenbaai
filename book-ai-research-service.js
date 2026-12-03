@@ -7,6 +7,10 @@ const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResea
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
+const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
+// These existing providers are public/free bibliographic lookups. Sources
+// needing separately configured credentials are not newly probed here.
+const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
@@ -61,6 +65,10 @@ function limitsFor(input){
     if(!Number.isSafeInteger(input?.[key])||input[key]<1||input[key]>max)return null;
     out[key]=input[key];
   }
+  if(input?.maxIsbnLookups!==undefined){
+    if(!Number.isSafeInteger(input.maxIsbnLookups)||input.maxIsbnLookups<0||input.maxIsbnLookups>DIRECT_FREE_SOURCES.length)return null;
+    out.maxIsbnLookups=input.maxIsbnLookups;
+  }
   if(input?.maxCoverCandidates!==undefined){
     if(!Number.isSafeInteger(input.maxCoverCandidates)||input.maxCoverCandidates<0||input.maxCoverCandidates>8)return null;
     out.maxCoverCandidates=input.maxCoverCandidates;
@@ -104,7 +112,7 @@ function publicJob(job,now,edition=[],covers=null){
   return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
     batchId:job.batchId||null,state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
     limits:job.limits,used:job.used,createdAt:job.createdAt,finishedAt:job.finishedAt||null,
-    result,checkpoint:job.checkpoint||null,edition,covers,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
+    result,isbnAttempts:job.isbnAttempts||[],checkpoint:job.checkpoint||null,edition,covers,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
 }
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
 function makeRoom(s,count){
@@ -122,7 +130,7 @@ function makeRoom(s,count){
 function appendJob(db,s,{actorId,book,revision,limits,now,batchId=null}){
   const target=targetFor(book);
   const job={id:randomUUID(),actorId,bookId:book.id,identity:workKey(book),revision,title:target.title,author:target.author,
-    isbn:target.isbn,state:'queued',limits:{...limits},used:{ai:0,search:0,pages:0,covers:0},pageAttemptKeys:[],coverAttemptIds:[],createdAt:now,approvedIds:[],
+    isbn:target.isbn,state:'queued',limits:{...limits},used:{ai:0,search:0,pages:0,covers:0,isbn:0},pageAttemptKeys:[],coverAttemptIds:[],isbnAttempts:[],createdAt:now,approvedIds:[],
     ...(batchId?{batchId}:{})};
   importExistingEditionEvidence(db,s,book,now);
   importCoverCandidates(db,s,book,now);
@@ -152,7 +160,7 @@ function collectionPlan(db,input){
 }
 function batchView(s){
   const b=s?.batch;if(!b)return null;
-  const jobs=s.jobs.filter(j=>j.batchId===b.id),counts={},used={ai:0,search:0,pages:0,covers:0};
+  const jobs=s.jobs.filter(j=>j.batchId===b.id),counts={},used={ai:0,search:0,pages:0,covers:0,isbn:0};
   for(const j of jobs){
     counts[j.state]=(counts[j.state]||0)+1;
     for(const k of Object.keys(used))used[k]+=j.used?.[k]||0;
@@ -293,6 +301,26 @@ function recordCheckpoint(db,claim,checkpoint,now){
   job.leaseUntil=now+LEASE_MS;
   return true;
 }
+function reserveIsbnLookup(db,claim,source,now){
+  const job=store(db)?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!DIRECT_FREE_SOURCES.includes(source)
+    ||!Number.isSafeInteger(job.limits.maxIsbnLookups)||!Number.isSafeInteger(job.used.isbn)
+    ||job.used.isbn>=job.limits.maxIsbnLookups||!Array.isArray(job.isbnAttempts)||job.isbnAttempts.some(x=>x.source===source))return false;
+  const book=getLiveBook(db,job);
+  if(!book||!shouldProbe(db,book,false,source))return false;
+  job.used.isbn++;job.isbnAttempts.push({source,status:'started',at:now});job.leaseUntil=now+LEASE_MS;
+  return true;
+}
+function finishIsbnLookup(db,claim,source,result,now){
+  const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return false;
+  const attempt=job.isbnAttempts?.find(x=>x.source===source&&x.status==='started'),book=getLiveBook(db,job);
+  if(!attempt||!book)return false;
+  const checked=recordCheck(db,book,result,{source,now:new Date(now)});
+  attempt.status=String(checked.status||'error').slice(0,40);attempt.finishedAt=now;
+  importExistingEditionEvidence(db,s,book,now);importCoverCandidates(db,s,book,now);
+  job.leaseUntil=now+LEASE_MS;return true;
+}
 function reserveCoverAssessment(db,claim,now,allowVision=false,allowStorageRetry=false,allowPair=false){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now
@@ -405,7 +433,7 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
   return {ok:true,approved:claimIds.length,revision:reviewRevision(job)};
 }
 function createResearchService({settings=readResearchConfig(),loadDb,commit,paused=()=>false,
-  fetchImpl=globalThis.fetch,readPages,coverDownloader=downloadCover,saveCoverBuffer=null,hasCoverAsset=()=>false,readCoverBuffer=()=>null,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
+  fetchImpl=globalThis.fetch,readPages,coverDownloader=downloadCover,saveCoverBuffer=null,hasCoverAsset=()=>false,readCoverBuffer=()=>null,isbnSources=null,isbnGate=null,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
   if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
   let running=false,stopped=false,timer=null,claimRetryMs=1000;
   const enabled=settings.enabled===true&&settings.ai?.length>0&&settings.search?.length>0;
@@ -475,6 +503,25 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         :reserveForJob(db,claim.job,kind,purpose,now(),run);
       const coordinator=createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
+      // Look up only missing checks, through the same gate as the existing
+      // enrichment worker. Count each ISBN lookup before making it; retries
+      // never silently increase the original allowance.
+      if(isbnSources&&isbnGate&&claim.job.limits.maxIsbnLookups>0&&claim.job.isbn){
+        const available=new Set(isbnSources.list().filter(x=>x.enabled).map(x=>x.id));
+        for(const source of DIRECT_FREE_SOURCES){
+          if(stopped||paused())break;
+          if(!available.has(source)||!shouldProbe(loadDb(),claim.book,false,source))continue;
+          const permit=isbnGate.claim(source);if(!permit.ok)continue;
+          let result={status:'error',metadata:null};
+          try{
+            const allowed=await commit(db=>!stopped&&!paused()&&reserveIsbnLookup(db,claim.job,source,now()));
+            if(!allowed)continue;
+            if(stopped||paused())break;
+            try{result=await isbnSources.probe(source,claim.book);}catch{}
+            if(!stopped&&!paused())await commit(db=>!paused()&&finishIsbnLookup(db,claim.job,source,result,now()));
+          }finally{permit.finish(result.status);}
+        }
+      }
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
         cachedSources:cachedResearchSources(loadDb(),claim.book),
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
@@ -579,5 +626,5 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   }
   return {status,start,resume,previewBatch,startBatch,controlBatch,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
-module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,collectionPlan,enqueueCollection,changeBatch,batchView,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveCoverAssessment,finishCoverAssessment,finishCoverVision,finishJob,resumeJob,
+module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,collectionPlan,enqueueCollection,changeBatch,batchView,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveIsbnLookup,finishIsbnLookup,reserveCoverAssessment,finishCoverAssessment,finishCoverVision,finishJob,resumeJob,
   approve,approvedKnowledge,applyStructuredKnowledge,createResearchService};
