@@ -53,8 +53,8 @@ async function main(){
   assert.equal(matchesConcept('horses','animals'),true);
   assert.equal(matchesConcept('animals','horses'),false);
   assert.equal(matchesConcept('baking','cooking'),false);
-  const book={title:'Testboek',author:'Testauteur',isbn:'9789048846757',barcode:'secret',loans:['private'],personalNotes:'private'};
-  const page={title:book.title,author:book.author,isbn:book.isbn,confidence:'isbn',sourceUrl:'https://example.org/book?tracking=x',description:'Dit boek gaat over paarden en vriendschap.',tags:['Horses']};
+  const book={title:'Testboek',author:'Testauteur',metadataIsbn:'9789048846757',barcode:'secret',loans:['private'],personalNotes:'private'};
+  const page={title:book.title,author:book.author,isbn:book.metadataIsbn,confidence:'isbn',sourceUrl:'https://example.org/book?tracking=x',description:'Dit boek gaat over paarden en vriendschap.',tags:['Horses']};
   assert.deepEqual(Object.keys(targetFor(book)),['title','author','isbn']);
   assert.equal(targetFor({...book,personalLoanOnly:true}),null);
   const evidence=prepareEvidence(book,[page,{...page,isbn:'9789048863228'},{...page,author:'wrong',sourceUrl:'https://other.example/book'}]);
