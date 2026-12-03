@@ -1,6 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
+const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
 const {normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 async function main(){
@@ -26,7 +27,7 @@ async function main(){
   assert.equal(reserve(restored,c,{tokens:100,now:Date.UTC(2027,0,1)}).ok,true);
 
   const state={}, calls=[];
-  const cf={...config('cloudflare'),accountId:'a'.repeat(32)};
+  const cf={...config('cloudflare'),accountId:'a'.repeat(32),models:['@cf/test/model']};
   const coordinator=createCoordinator({providers:[c,cf],commit:async fn=>fn(state),now:()=>time,
     fetchImpl:async(url,options)=>{
       calls.push({url,body:JSON.parse(options.body)});
@@ -71,6 +72,33 @@ async function main(){
   }}});
   assert.equal(analysis.value[0].status,'proposed');
   assert.equal((await analyzeBook({book:{...book,themesCleared:true},pages:[page]})).status,'protected_themes');
+  assert.equal(validConfig({...config('cloudflare'),accountId:'a'.repeat(32),models:['openai/paid']}),false);
+  assert.equal(queryFor(targetFor(book),'isbn'),book.metadataIsbn);
+  assert.equal(queryFor(targetFor(book),'evil'), '');
+  const searchDb={},searchCalls=[];
+  const searchCfg=(id,maxUnitsPerCall)=>({...config(),id,maxUnitsPerCall});
+  const searcher=createSearchCoordinator({providers:[searchCfg('exa',2000),searchCfg('tavily',1)],commit:async f=>f(searchDb),now:()=>time,
+    fetchImpl:async(url,options)=>{
+      const body=JSON.parse(options.body);searchCalls.push({url,body});
+      if(url.includes('exa'))return new Response('{}',{status:429});
+      return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/book',content:'onbewezen tekst'}]}));
+    }});
+  const sr=await searcher.search(targetFor(book),'isbn');
+  assert.equal(sr.provider,'tavily');assert.equal(searchCalls[0].body.type,'lite');
+  assert.equal(searchCalls[1].body.auto_parameters,false);assert.equal(searchCalls[1].body.include_raw_content,false);
+  assert.equal(searchDb.aiResearchQuota.exa.unit,'microdollars');assert.equal(searchDb.aiResearchQuota.tavily.unit,'credits');
+  const intents=[];
+  const outcome=await researchBook({book,maxQueries:2,searcher:{search:async(target,intent)=>{
+    intents.push(intent);return {ok:true,provider:'mock',pages:[{url:'https://example.org/'+intent,title:book.title,description:'verzonnen informatie'}]};
+  }},readPages:async(input,target)=>[{...page,sourceUrl:input.pages[0].url}],
+    coordinator:{ask:async task=>{
+      assert.ok(!task.input.includes('verzonnen informatie'));
+      if(task.input.includes('"available"'))return {ok:true,value:task.validate({intent:'characters'})};
+      return {ok:true,value:task.validate(claims),provider:'mock'};
+    }}});
+  assert.deepEqual(intents,['isbn','characters']);assert.equal(outcome.ok,true);
+  assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,2);
+  assert.ok(!JSON.stringify(outcome).includes('verzonnen informatie'));
   console.log('book AI coordinator and knowledge tests passed');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

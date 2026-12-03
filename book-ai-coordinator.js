@@ -9,6 +9,7 @@ const PROVIDERS=Object.freeze({
   groq:{url:'https://api.groq.com/openai/v1/chat/completions',output:'max_completion_tokens'},
   cloudflare:{output:'max_tokens'},
   openrouter:{url:'https://openrouter.ai/api/v1/chat/completions',output:'max_tokens'},
+  gemini:{url:'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',output:'max_tokens'},
   zai:{url:'https://api.z.ai/api/paas/v4/chat/completions',output:'max_tokens'}
 });
 const int=n=>Number.isSafeInteger(n)&&n>0;
@@ -31,12 +32,21 @@ function validConfig(c){
     &&keyValid(c.quotaAccount)&&Array.isArray(c.models)&&c.models.length>0&&c.models.length<=20
     &&c.models.every(m=>typeof m==='string'&&/^[a-z0-9@][a-z0-9@._:/-]{0,150}$/i.test(m))
     &&new Set(c.models).size===c.models.length
+    &&(c.id!=='cloudflare'||c.models.every(m=>m.startsWith('@cf/')))
     &&(c.id!=='openrouter'||c.models.every(m=>m.endsWith(':free')&&m!=='openrouter/free'))
     &&['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth']
       .every(k=>cap(c.limits?.[k],1000000000)));
 }
 function reserve(db,c,{tokens,now=Date.now()}){
-  if(!validConfig(c)||!cap(tokens,200000)||!Number.isSafeInteger(now)||now<0||now>8640000000000000)
+  if(!validConfig(c))return {ok:false,status:'not_configured'};
+  return reserveBudget(db,c,{tokens,now,unit:'tokens'});
+}
+// Shared durable accounting: search credits and token counts use different
+// provider namespaces and are explicitly tagged with their unit.
+function reserveBudget(db,c,{tokens,now=Date.now(),unit}){
+  if(!keyValid(c?.id)||!keyValid(c?.quotaAccount)||!['tokens','microdollars','credits'].includes(unit)
+    ||!['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth'].every(k=>cap(c.limits?.[k],1000000000))
+    ||!cap(tokens,200000)||!Number.isSafeInteger(now)||now<0||now>8640000000000000)
     return {ok:false,status:'not_configured'};
   const {day,month}=periods(now), limits=c.limits;
   const root=db.aiResearchQuota;
@@ -46,7 +56,7 @@ function reserve(db,c,{tokens,now=Date.now()}){
   // silently reset usage. Account changes require a separate migration.
   const prev=root&&Object.hasOwn(root,c.id)?root[c.id]:null;
   if(prev&&(!Number.isSafeInteger(prev.lastAt)||now<prev.lastAt
-    ||prev.account!==c.quotaAccount||!Array.isArray(prev.minute)
+    ||prev.account!==c.quotaAccount||(prev.unit||'tokens')!==unit||!Array.isArray(prev.minute)
     ||!prev.day||!prev.month||!['day','month'].every(k=>Number.isSafeInteger(prev[k].requests)
       &&prev[k].requests>=0&&Number.isSafeInteger(prev[k].tokens)&&prev[k].tokens>=0
       &&typeof prev[k].key==='string')
@@ -63,7 +73,7 @@ function reserve(db,c,{tokens,now=Date.now()}){
   const id=randomUUID();
   minute.push({at:now,tokens});
   for(const window of [daily,monthly]){window.requests++;window.tokens+=tokens;}
-  (db.aiResearchQuota||={})[c.id]={account:c.quotaAccount,lastAt:now,minute,day:daily,month:monthly,blocked:false};
+  (db.aiResearchQuota||={})[c.id]={account:c.quotaAccount,unit,lastAt:now,minute,day:daily,month:monthly,blocked:false};
   return {ok:true,id,tokens};
 }
 function block(db,c){
@@ -72,7 +82,7 @@ function block(db,c){
 }
 function publicStatus(db,c){
   const x=db.aiResearchQuota?.[c.id];
-  return {provider:c.id,enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
+  return {provider:c.id,unit:x?.unit||'tokens',enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
 }
 async function boundedJson(response,max=1000000){
   if(!response.body||typeof response.body.getReader!=='function')throw Error('invalid_response');
@@ -151,4 +161,4 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   }
   return {ask};
 }
-module.exports={validConfig,reserve,block,publicStatus,createCoordinator};
+module.exports={validConfig,reserve,reserveBudget,block,publicStatus,createCoordinator,boundedJson};
