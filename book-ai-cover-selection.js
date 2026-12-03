@@ -119,7 +119,7 @@ async function assessVision(book,buffer,coordinator){
 }
 function pendingCandidate(store,book,attempted=[]){
   const entry=entryFor(store,book);
-  return entry?.candidates.find(c=>!c.assessment&&!attempted.includes(c.id))||null;
+  return entry?.candidates.find(c=>(!c.assessment||c.assessment.status==='unavailable')&&!attempted.includes(c.id))||null;
 }
 function recordAssessment(store,book,id,assessment,now){
   const c=entryFor(store,book)?.candidates.find(x=>x.id===id);

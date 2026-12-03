@@ -172,6 +172,10 @@ async function main(){
   assert.equal(recordVision(coverDb.aiBookResearch,coverBook,chosen.id,chosen.assessment.contentHash,visual,now),true);
   assert.equal(coverView(coverDb.aiBookResearch,coverBook).suggestedId,chosen.id);
   assert.equal(coverView(coverDb.aiBookResearch,{...coverBook,coverCrop:{x:1}}).suggestedId,null);
+  const {pendingCandidate,recordAssessment}=require('../book-ai-cover-selection');
+  assert.equal(recordAssessment(coverDb.aiBookResearch,coverBook,chosen.id,{status:'unavailable'},now),true);
+  assert.equal(pendingCandidate(coverDb.aiBookResearch,coverBook,[chosen.id]),null);
+  assert.equal(pendingCandidate(coverDb.aiBookResearch,coverBook,[]).id,chosen.id);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const claim=claimJob(stale,now);assert.ok(claim);
   stale.books[0].title='Ander boek';

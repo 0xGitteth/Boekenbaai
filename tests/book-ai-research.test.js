@@ -98,6 +98,22 @@ async function main(){
   assert.equal(sr.provider,'tavily');assert.equal(searchCalls[0].body.type,'lite');
   assert.equal(searchCalls[1].body.auto_parameters,false);assert.equal(searchCalls[1].body.include_raw_content,false);
   assert.equal(searchDb.aiResearchQuota.exa.unit,'microdollars');assert.equal(searchDb.aiResearchQuota.tavily.unit,'credits');
+  const emptyDb={},emptyCalls=[];
+  const emptySearch=createSearchCoordinator({providers:[searchCfg('exa',2000),searchCfg('tavily',1)],commit:async f=>f(emptyDb),now:()=>time,fetchImpl:async url=>{
+    emptyCalls.push(url);
+    if(url.includes('exa'))return new Response(JSON.stringify({costDollars:{total:0.001},results:[]}));
+    return new Response(JSON.stringify({usage:{credits:1},results:[{title:'Catalogus',url:'https://example.org/record?id=123',content:'ISBN '+book.metadataIsbn}]}));
+  }});
+  const fallback=await emptySearch.search(targetFor(book),'isbn');
+  assert.equal(fallback.provider,'tavily');assert.equal(emptyCalls.length,2);
+  assert.equal(fallback.pages[0].snippets[0],'ISBN '+book.metadataIsbn);
+  const fallbackFetched=[];
+  await discoverPages({pages:fallback.pages},targetFor(book),{fetchPage:async url=>{fallbackFetched.push(url);return url.endsWith('/robots.txt')?{status:404,body:''}:{status:404,body:''};},maxPages:1});
+  assert.ok(fallbackFetched.includes(fallback.pages[0].url));
+  const variantBook={...book,author:'Jeff Kinney'};
+  const variantPage={...page,author:'Kinney, Jeff'};
+  assert.equal(prepareEvidence(variantBook,[variantPage]).length,1);
+  assert.equal(prepareEvidence(variantBook,[{...variantPage,isbn:'9789048863228'}]).length,0);
   assert.ok(listConcepts().length>150,'reuse existing catalogue and advisor vocabulary');
   const broadCrime=conceptFor('criminaliteit en misdaad');
   assert.ok(broadCrime);

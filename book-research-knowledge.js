@@ -1,6 +1,7 @@
 'use strict';
 const {createHash}=require('node:crypto');
 const {isbnOf,workKey}=require('./book-free-metadata');
+const {sameBookTitle,equivalentAuthorName}=require('./book-import-autonomy');
 const {CANONICAL_THEMES,EXACT_THEME_MAP,parseMultiValueField}=require('./book-theme-normalization');
 const {THEMES:ADVISOR_THEMES,SUBTOPICS:ADVISOR_PARENTS}=require('./student-choice-themes');
 const norm=x=>String(x??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('nl-NL');
@@ -139,7 +140,8 @@ function pageMatchesTarget(target,page){
   return Boolean(target&&page&&['isbn','title_author'].includes(page.confidence)
     &&(!page.isbn||page.isbn===target.isbn)
     &&(page.confidence!=='isbn'||Boolean(target.isbn&&page.isbn===target.isbn))
-    &&norm(page.title)===norm(target.title)&&norm(page.author)===norm(target.author));
+    &&(page.confidence==='isbn'?sameBookTitle(page.title,target.title)&&equivalentAuthorName(page.author,target.author)
+      :norm(page.title)===norm(target.title)&&norm(page.author)===norm(target.author)));
 }
 function prepareEvidence(book,pages){
   const target=targetFor(book);if(!target)return [];

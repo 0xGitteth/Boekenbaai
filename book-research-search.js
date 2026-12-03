@@ -1,7 +1,7 @@
 'use strict';
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
-const {discoverPages,parseResearchPage}=require('./book-brave-fetch');
+const {discoverPages,parseResearchPage,candidateMayMatch}=require('./book-brave-fetch');
 const {targetFor,sourceReference,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'beschrijving samenvatting uitgever',
@@ -35,8 +35,9 @@ function candidateRows(payload,provider){
     url.hash='';
     if(seen.has(url.href))continue;
     seen.add(url.href);
-    const description=provider==='tavily'?item.content:Array.isArray(item.highlights)?item.highlights.join(' '):'';
-    pages.push({title:item.title.slice(0,350),url:url.href,description:typeof description==='string'?description.slice(0,1000):''});
+    const fragments=provider==='tavily'?[item.content]:Array.isArray(item.highlights)?item.highlights:[];
+    const snippets=fragments.filter(x=>typeof x==='string').slice(0,6).map(x=>x.slice(0,1000));
+    pages.push({title:item.title.slice(0,350),url:url.href,snippets});
   }
   return pages;
 }
@@ -47,6 +48,7 @@ function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch
     const query=queryFor(target,intent);
     if(!query)return {ok:false,status:'invalid_query'};
     const attempts=[];
+    let lastEmpty=null;
     for(const c of providers){
       if(!validSearchConfig(c))continue;
       let permit;try{permit=await commit(db=>reserveGate(db,()=>reserveBudget(db,c,{tokens:c.maxUnitsPerCall,now:now(),unit:c.id==='exa'?'microdollars':'credits'})));}
@@ -73,7 +75,11 @@ function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch
           if(!Number.isSafeInteger(units)||units<0||units>permit.tokens){status='usage_unverified';mustBlock=true;}
           else{
             const pages=candidateRows(payload,c.id);
-            if(pages)return {ok:true,provider:c.id,pages,attempts};
+            if(pages){
+              const matched=pages.filter(page=>candidateMayMatch(target,page));
+              if(matched.length)return {ok:true,provider:c.id,pages:matched,attempts};
+              lastEmpty=c.id;status='no_candidates';
+            }
           }
         }
       }catch{status=controller.signal.aborted?'timeout':'provider_error';}
@@ -81,6 +87,7 @@ function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch
       attempts.push({provider:c.id,status});
       if(mustBlock){try{await commit(db=>block(db,c));}catch{return {ok:false,status:'ledger_unavailable',attempts};}}
     }
+    if(lastEmpty&&attempts.every(a=>a.status==='no_candidates'))return {ok:true,provider:lastEmpty,pages:[],attempts};
     return {ok:false,status:'no_provider',attempts};
   }
   return {search};
@@ -143,7 +150,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     if(refs.length){
       attemptBudget.revalidating=true;
       try{
-        const found=await readPages({pages:refs.map(url=>({url,title:target.title,description:target.author}))},target,
+        const found=await readPages({pages:refs.map(url=>({url,title:target.title,snippets:[target.author]}))},target,
           {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget});
         for(const p of found)keep(p);
       }finally{attemptBudget.revalidating=false;}
