@@ -61,6 +61,21 @@ for(const [id,entry] of Object.entries(ADVISOR_THEMES)){
   const type=['humor','suspense','exciting','realistic'].includes(id)?'reading_trait':'subject';
   advisorIds.set(id,register(entry[0],type,'advisor'));
 }
+// The original dialogue vocabulary has broad traits outside THEMES.
+// Link their literal meanings, not every word in their heuristic match lists.
+const broadAdvisorLabels={mystery:'Mysterie',puzzles:'Raadsels',people:'Mensen',choices:'Keuzes',
+  relationships:'Relaties',friendship:'Vriendschap',team:'Samenwerken',independent:'Zelfstandigheid',
+  realistic:'Realistisch',school:'School',urban:'Stad',nature:'Natuur',animals:'Dieren',
+  adventure:'Avontuur',discovery:'Ontdekken',unusual:'Ongebruikelijk',fantasy:'Fantasy',
+  science:'Wetenschap',technology:'Technologie',history:'Geschiedenis',true:'Waargebeurd',
+  facts:'Feiten',action:'Actie',danger:'Gevaar',competition:'Competitie',sport:'Sport',
+  challenge:'Uitdaging',humor:'Humor',calm:'Rustig',fast:'Snel tempo',balanced:'Gelijkmatig tempo',
+  dialogue:'Dialoog',setting:'Omgeving',twist:'Plotwending',slow:'Langzaam opgebouwde spanning',
+  murder:'Moord',horror:'Horror'};
+for(const [trait,label] of Object.entries(broadAdvisorLabels)){
+  if(!advisorIds.has(trait))advisorIds.set(trait,register(label,
+    ['realistic','calm','fast','balanced','slow'].includes(trait)?'reading_trait':'subject','advisor'));
+}
 for(const [child,parent] of Object.entries(ADVISOR_PARENTS))addParent(advisorIds.get(child),advisorIds.get(parent));
 // Keep specific concepts specific even when the legacy catalogue groups them.
 addParent('crime',advisorIds.get('crime'));

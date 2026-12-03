@@ -50,6 +50,7 @@ async function main(){
   const traits=new Map(approvedAdvisorTraits(db,db.books[0]));
   assert.equal(traits.get('horses'),3);assert.equal(traits.get('animals'),3);
   assert.equal(traits.has('horseRiding'),false);
+  assert.equal(traits.has('sport'),false,'a horse is not necessarily a sporting theme');
   const works=groupBooks(db),profile=profilesForWorks(works).get(works[0].key);
   assert.equal(profile.get('horses'),3);
   assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
