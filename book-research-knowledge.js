@@ -1,7 +1,8 @@
 'use strict';
 const {createHash}=require('node:crypto');
 const {isbnOf,workKey}=require('./book-free-metadata');
-const {CANONICAL_THEMES,parseMultiValueField}=require('./book-theme-normalization');
+const {CANONICAL_THEMES,EXACT_THEME_MAP,parseMultiValueField}=require('./book-theme-normalization');
+const {THEMES:ADVISOR_THEMES,SUBTOPICS:ADVISOR_PARENTS}=require('./student-choice-themes');
 const norm=x=>String(x??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('nl-NL');
 const digest=x=>createHash('sha256').update(x).digest('hex');
 const SOURCE_FIELDS=new Set(['subjects','subject','topics','topic','keywords','tags','categories','category','onderwerpen','onderwerp','trefwoorden','thema','themas',"thema's","thema’s",'themes','motieven','genre','genres']);
@@ -29,11 +30,68 @@ for(const label of CANONICAL_THEMES){
   const id='legacy-'+digest(norm(label)).slice(0,16);
   concepts.set(id,{id,label,type:'theme',aliases:[label],parents:[]});
 }
+// Preserve existing stable IDs; bring the established catalogue and advisor
+// vocabularies together without treating every broad matching rule as a synonym.
 const lookup=new Map();
 for(const c of concepts.values())for(const alias of [c.label,...c.aliases])lookup.set(norm(alias),c.id);
+function register(label,type,prefix){
+  const key=norm(label);
+  if(!key)return null;
+  if(lookup.has(key))return lookup.get(key);
+  const id=prefix+'-'+digest(key).slice(0,20);
+  concepts.set(id,{id,label:String(label).trim(),type,aliases:[String(label).trim()],parents:[]});
+  lookup.set(key,id);
+  return id;
+}
+function addParent(child,parent){
+  if(!child||!parent||child===parent||!concepts.has(child)||!concepts.has(parent))return;
+  // A pre-existing mapping must never introduce a cyclic hierarchy.
+  const pending=[parent],seen=new Set();
+  while(pending.length){
+    const id=pending.pop();if(id===child)return;
+    if(seen.has(id))continue;seen.add(id);pending.push(...(concepts.get(id)?.parents||[]));
+  }
+  const parents=concepts.get(child).parents;
+  if(!parents.includes(parent))parents.push(parent);
+}
+const advisorIds=new Map();
+for(const [id,entry] of Object.entries(ADVISOR_THEMES)){
+  if(!Array.isArray(entry)||typeof entry[0]!=='string')continue;
+  const type=['humor','suspense','exciting','realistic'].includes(id)?'reading_trait':'subject';
+  advisorIds.set(id,register(entry[0],type,'advisor'));
+}
+for(const [child,parent] of Object.entries(ADVISOR_PARENTS))addParent(advisorIds.get(child),advisorIds.get(parent));
+// Keep specific concepts specific even when the legacy catalogue groups them.
+addParent('crime',advisorIds.get('crime'));
+addParent('growth',advisorIds.get('growth'));
+addParent('equestrian',lookup.get(norm('Sport')));
+addParent('riding',lookup.get(norm('Sport')));
+addParent('bullying',advisorIds.get('outsider'));
+const evidenceParents=new Map();
+for(const [id,entry] of Object.entries(ADVISOR_THEMES)){
+  for(const term of Array.isArray(entry?.[2])?entry[2]:[]){
+    if(typeof term!=='string'||!term.trim())continue;
+    const key=norm(term);
+    if(!evidenceParents.has(key))evidenceParents.set(key,{term,ids:new Set()});
+    const parent=advisorIds.get(id);if(parent)evidenceParents.get(key).ids.add(parent);
+  }
+}
+// Pupil utterance patterns are intentionally not book evidence. Even the
+// existing catalogue evidence lists can contain broader matching terms;
+// retain them as distinct concepts, using only unambiguous parent links.
+for(const {term,ids} of evidenceParents.values()){
+  const id=register(term,'subject','term');
+  if(ids.size===1)addParent(id,[...ids][0]);
+}
+for(const [term,theme] of EXACT_THEME_MAP){
+  const parent=lookup.get(norm(theme));
+  if(!parent||typeof term!=='string'||!term.trim())continue;
+  addParent(register(term,'subject','term'),parent);
+}
 function conceptFor(value){
   const c=concepts.get(lookup.get(norm(value)));return c?structuredClone(c):null;
 }
+function listConcepts(){return [...concepts.values()].map(c=>structuredClone(c));}
 function normalizeSourceTerms(fields){
   const found=new Map();
   for(const [field,raw] of Object.entries(fields||{})){
@@ -133,4 +191,4 @@ async function analyzeBook({book,pages,coordinator}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={conceptFor,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook};
+module.exports={conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook};

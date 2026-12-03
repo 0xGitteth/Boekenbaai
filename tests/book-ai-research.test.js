@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
 const {parseResearchPage,parseBookPage}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
-const {normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
+const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
@@ -92,6 +92,18 @@ async function main(){
   assert.equal(sr.provider,'tavily');assert.equal(searchCalls[0].body.type,'lite');
   assert.equal(searchCalls[1].body.auto_parameters,false);assert.equal(searchCalls[1].body.include_raw_content,false);
   assert.equal(searchDb.aiResearchQuota.exa.unit,'microdollars');assert.equal(searchDb.aiResearchQuota.tavily.unit,'credits');
+  assert.ok(listConcepts().length>150,'reuse existing catalogue and advisor vocabulary');
+  const broadCrime=conceptFor('criminaliteit en misdaad');
+  assert.ok(broadCrime);
+  assert.notEqual(broadCrime.id,conceptFor('georganiseerde misdaad').id);
+  assert.equal(matchesConcept(conceptFor('georganiseerde misdaad').id,broadCrime.id),true);
+  assert.equal(matchesConcept(broadCrime.id,conceptFor('georganiseerde misdaad').id),false);
+  assert.equal(matchesConcept(conceptFor('Paardensport').id,conceptFor('Sport').id),true);
+  assert.ok(conceptFor('fotografie'),'retain existing advisor interests');
+  const multilingual=normalizeSourceTerms({Subjects:['Horses','horse riding','Baking'],onderwerpen:['Paarden','Koken']});
+  assert.equal(multilingual.filter(x=>x.conceptId==='horses').length,1);
+  assert.notEqual(conceptFor('Bakken').id,conceptFor('Koken').id);
+  assert.equal(matchesConcept(conceptFor('Dieren').id,conceptFor('Paarden').id),false);
   const reviewHtml='<html><h1>Boekverslag Nederlands Testboek door Testauteur</h1><article><p>De hoofdpersoon is een meisje dat dol is op paarden. Ze bezoekt een manege en leert daar paardrijden. Vriendschap speelt een grote rol.</p><h2>Reacties</h2><p>Onverwant commentaar</p></article></html>';
   const review=parseResearchPage(reviewHtml,targetFor(book),'https://example.org/review');
   assert.equal(review.sourceKind,'analysis');assert.equal(review.confidence,'title_author');assert.equal(review.isbn,'');
