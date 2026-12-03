@@ -129,12 +129,19 @@ function prepareEvidence(book,pages){
   const result=[],seen=new Set(),seenContent=new Set();let remainingBytes=22000;
   for(const page of (Array.isArray(pages)?pages:[]).slice(0,12)){
     if(!page||!['isbn','title_author'].includes(page.confidence))continue;
-    let url;try{url=new URL(page.sourceUrl);if(url.protocol!=='https:'||url.username||url.password)continue;}catch{continue;}
-    url.hash='';
-    // Preserve public bibliographic identifiers, never tracking/session data.
-    for(const [key,value] of [...url.searchParams]){
-      if(!['id','isbn','book','boek','title','slug','p','page'].includes(key.toLowerCase())||!/^[a-z0-9._ -]{1,120}$/i.test(value))url.searchParams.delete(key);
-    }
+    let url;
+    try{
+      url=new URL(page.sourceUrl);
+      if(url.protocol!=='https:'||url.username||url.password||url.href.length>2048)continue;
+      // Preserve the actual public document identity. Do not silently remove
+      // unknown query parameters, which can select a different book/edition.
+      // Reject credential-bearing URLs rather than rewriting the reference.
+      if([...url.searchParams].some(([key,value])=>
+        /(?:^|[_-])(?:token|secret|password|session|signature|credential|auth|api[_-]?key)(?:$|[_-])/i.test(key)
+        ||/^(?:accessToken|sessionId|apiKey|sig|key|jwt|code|authorization)$/i.test(key)
+        ||value.length>512||/[\u0000-\u001f\u007f]/.test(value)))continue;
+      url.hash='';
+    }catch{continue;}
     if(seen.has(url.href))continue;
     // Do not accept another explicit ISBN as evidence in this first edition-
     // scoped implementation. Work-level sharing requires separate review.

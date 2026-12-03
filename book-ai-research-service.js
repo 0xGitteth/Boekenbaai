@@ -153,9 +153,9 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
   return {ok:true,approved:claimIds.length,revision:reviewRevision(job)};
 }
 function createResearchService({settings=readResearchConfig(),loadDb,commit,paused=()=>false,
-  fetchImpl=globalThis.fetch,readPages,now=Date.now,autoSchedule=true}={}){
+  fetchImpl=globalThis.fetch,readPages,now=Date.now,autoSchedule=true,setTimer=setTimeout,clearTimer=clearTimeout}={}){
   if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
-  let running=false,stopped=false,timer=null;
+  let running=false,stopped=false,timer=null,claimRetryMs=1000;
   const enabled=settings.enabled===true&&settings.ai?.length>0&&settings.search?.length>0;
   function status(){
     const db=loadDb(),s=store(db),books=[],seen=new Set();
@@ -178,15 +178,16 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   }
   function schedule(delay=100){
     if(!enabled||!autoSchedule||stopped||running||timer)return;
-    timer=setTimeout(()=>{timer=null;void runOnce();},delay);timer.unref?.();
+    timer=setTimer(()=>{timer=null;return runOnce();},delay);timer?.unref?.();
   }
   async function runOnce(){
     if(!enabled||stopped||running)return {ok:false,status:'inactive'};
     if(paused()){schedule(4000);return {ok:false,status:'paused'};}
-    running=true;let claim;
+    running=true;let claim,retryDelay=null;
     try{
       claim=await commit(db=>paused()?null:claimJob(db,now()));
-      if(!claim)return {ok:false,status:'no_job'};
+      claimRetryMs=1000;
+      if(!claim){if(paused())retryDelay=4000;return {ok:false,status:'no_job'};}
       const gate=kind=>(db,run,purpose)=>stopped||paused()?{ok:false,status:'paused'}
         :reserveForJob(db,claim.job,kind,purpose,now(),run);
       const coordinator=createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
@@ -196,15 +197,21 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       return await commit(db=>finishJob(db,claim.job,result,now()));
     }catch{
       if(claim){try{await commit(db=>finishJob(db,claim.job,null,now()));}catch{}}
+      else{
+        // A temporary claim/lock error must not strand a durable queued job.
+        // Reclaiming only queued jobs never automatically retries provider calls.
+        retryDelay=claimRetryMs;
+        claimRetryMs=Math.min(60000,claimRetryMs*2);
+      }
       return {ok:false,status:'research_error'};
-    }finally{running=false;}
+    }finally{running=false;if(retryDelay!==null)schedule(retryDelay);}
   }
   async function approveClaims(input,actorId){
     if(stopped||paused())return {ok:false,status:'paused'};
     return commit(db=>paused()?{ok:false,status:'paused'}:approve(db,{actorId,jobId:input?.jobId,
       revision:input?.revision,claimIds:input?.claimIds,confirm:input?.confirm,now:now()}));
   }
-  return {status,start,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimeout(timer);timer=null;}};
+  return {status,start,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
 module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,finishJob,
   approve,approvedKnowledge,createResearchService};

@@ -1,7 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
-const {parseResearchPage,parseBookPage}=require('../book-brave-fetch');
+const {parseResearchPage,parseBookPage,discoverPages}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
 const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
@@ -64,7 +64,13 @@ async function main(){
   assert.deepEqual(Object.keys(targetFor(book)),['title','author','isbn']);
   assert.equal(targetFor({...book,personalLoanOnly:true}),null);
   const evidence=prepareEvidence(book,[page,{...page,isbn:'9789048863228'},{...page,author:'wrong',sourceUrl:'https://other.example/book'}]);
-  assert.equal(evidence.length,1);assert.equal(evidence[0].url,'https://example.org/book');
+  assert.equal(evidence.length,1);assert.equal(evidence[0].url,page.sourceUrl);
+  const queryPages=prepareEvidence(book,[
+    {...page,sourceUrl:'https://example.org/catalog?record=123'},
+    {...page,sourceUrl:'https://example.org/catalog?record=456',description:'Een andere gecontroleerde beschrijving.'},
+    {...page,sourceUrl:'https://example.org/catalog?session_token=private',description:'Onveilige verwijzing.'}
+  ]);
+  assert.deepEqual(queryPages.map(p=>p.url),['https://example.org/catalog?record=123','https://example.org/catalog?record=456']);
   const claims={claims:[{type:'theme',label:'Horses',relevance:'central',sourceId:'s1',quote:'paarden'}]};
   const p=proposals(book,evidence,claims);
   assert.equal(p[0].type,'subject');assert.equal(p[0].status,'proposed');assert.equal(p[0].conceptId,'horses');
@@ -119,6 +125,25 @@ async function main(){
   const character=proposals(book,reviewEvidence,{claims:[{type:'character',label:'Een meisje dat van paarden houdt',relevance:'central',sourceId:'s1',quote:'een meisje dat dol is op paarden'}]});
   assert.equal(character[0].scope,'work');assert.equal(character[0].sourceKind,'analysis');
   assert.equal(character[0].conceptId,null);assert.ok(!JSON.stringify(character).includes('een meisje dat dol is op paarden'));
+  const fetched=[];
+  const target=targetFor(book);
+  const attemptBudget={remaining:1,visited:new Set(),robots:new Map()};
+  const badCandidates=[1,2,3].map(n=>({title:book.title,url:'https://example.org/bad'+n,description:book.author+' '+book.metadataIsbn}));
+  const badFetch=async url=>{
+    fetched.push(url);
+    return url.endsWith('/robots.txt')?{status:404,body:''}:{status:200,body:'<html>not a matching book</html>',finalUrl:url};
+  };
+  await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget});
+  await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget});
+  assert.equal(fetched.filter(x=>!x.endsWith('/robots.txt')).length,1,'failed pages consume the shared attempt budget');
+  assert.equal(attemptBudget.remaining,0);
+  const acrossQueries={remaining:2,visited:new Set(),robots:new Map()},repeated=[];
+  const failedPage=async url=>{repeated.push(url);return url.endsWith('/robots.txt')?{status:404,body:''}:{status:404,body:''};};
+  await discoverPages({pages:badCandidates.slice(0,1)},target,{fetchPage:failedPage,maxPages:1,attemptBudget:acrossQueries});
+  await discoverPages({pages:badCandidates.slice(0,2)},target,{fetchPage:failedPage,maxPages:1,attemptBudget:acrossQueries});
+  assert.equal(repeated.filter(x=>x===badCandidates[0].url).length,1);
+  assert.equal(repeated.filter(x=>x.endsWith('/robots.txt')).length,1);
+  assert.equal(acrossQueries.remaining,0);
   const intents=[];
   const outcome=await researchBook({book,maxQueries:2,searcher:{search:async(target,intent)=>{
     intents.push(intent);return {ok:true,provider:'mock',pages:[{url:'https://example.org/'+intent,title:book.title,description:'verzonnen informatie'}]};

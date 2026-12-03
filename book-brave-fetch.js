@@ -520,9 +520,17 @@ function candidateMayMatch(target,candidate){
     .map(normalize).filter(part=>part.length>=7&&part.split(' ').length>=2)
     .some(part=>(' '+title+' ').includes(' '+part+' '));
 }
-async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},parsePage=parseBookPage}={}) {
+async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},parsePage=parseBookPage,attemptBudget=null}={}) {
   const candidates=rankPublisherCandidates((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
-  const outputs=[];const visited=new Set();const robots=new Map();
+  const outputs=[];
+  const visited=attemptBudget?.visited||new Set(),robots=attemptBudget?.robots||new Map();
+  function takeAttempt(url){
+    if(visited.has(url))return false;
+    if(attemptBudget&&(!Number.isSafeInteger(attemptBudget.remaining)||attemptBudget.remaining<=0))return false;
+    visited.add(url);
+    if(attemptBudget)attemptBudget.remaining--;
+    return true;
+  }
   async function readPage(url,options){
     const started=Date.now();
     try{return {...(await fetchPage(url,options)||{error:'request_error'}),elapsedMs:Date.now()-started};}
@@ -544,13 +552,21 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
     return robots.get(root)!==null && robotsAllowed(robots.get(root),u.pathname+u.search);
   }
   for(const candidate of candidates){
-    if(outputs.length>=maxPages)break;
+    if(outputs.length>=maxPages||(attemptBudget&&attemptBudget.remaining<=0))break;
     // Search metadata is only used for coarse preselection.
     if(!candidateMayMatch(target,candidate))continue;
     let u;try{u=safeCoverUrl(candidate.url);if(u.protocol!=='https:')continue;}catch{continue;}
-    if(visited.has(u.href))continue;visited.add(u.href);
+    u.hash='';
+    if(!takeAttempt(u.href))continue;
     if(!(await allowedPage(u.href)))continue;
-    const page=await readPage(u.href,{allowRedirect:allowedPage});
+    // The AI research job shares one attempted-page budget across queries;
+    // count failed candidates and redirect destinations, not just successes.
+    const allowRedirect=attemptBudget?async url=>{
+      let next;
+      try{next=safeCoverUrl(url);if(next.protocol!=='https:')return false;next.hash='';}catch{return false;}
+      return takeAttempt(next.href)&&await allowedPage(next.href);
+    }:allowedPage;
+    const page=await readPage(u.href,{allowRedirect});
     if(!page||page.error)onFailure('source_unavailable',failureDetail(u.href,'page',page));
     if(!page?.body)continue;
     const parsed=parsePage(page.body,target,page.finalUrl||u.href);

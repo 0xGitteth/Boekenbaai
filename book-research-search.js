@@ -127,16 +127,17 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     urls.add(p.sourceUrl);pages.push(p);
   };
   for(const p of initialPages.slice(0,maxPages))keep(p);
+  const attemptBudget={remaining:maxPages-pages.length,visited:new Set(urls),robots:new Map()};
   let stop='query_limit';
-  for(let i=0;i<maxQueries&&pages.length<maxPages;i++){
+  for(let i=0;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0;i++){
     const intent=await nextIntent(target,pages,used,coordinator);
     if(!intent){stop='intents_exhausted';break;}
     used.add(intent);
     const result=await searcher.search(target,intent);
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';break;}
-    const candidates=result.pages.filter(p=>!urls.has(p.url));
+    const candidates=result.pages.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
     let found=[];
-    try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage});}
+    try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage,attemptBudget});}
     catch{attempts.push({intent,provider:result.provider,status:'page_error'});continue;}
     for(const p of found)keep(p);
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});

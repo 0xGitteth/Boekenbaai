@@ -55,6 +55,23 @@ async function main(){
   const old=claimJob(interrupted,now);assert.ok(old);
   const restored=JSON.parse(JSON.stringify(interrupted));
   assert.equal(claimJob(restored,now+11*60*1000),null);assert.equal(restored.aiBookResearch.jobs[0].state,'interrupted');
+  const queuedDb=database(),timers=[];let failClaim=false,networkCalls=0;
+  const retryService=createResearchService({settings,loadDb:()=>queuedDb,now:()=>now,
+    commit:async fn=>{if(failClaim){failClaim=false;throw Error('temporary database lock');}return fn(queuedDb);},
+    fetchImpl:async()=>{networkCalls++;return new Response(JSON.stringify({usage:{credits:1},results:[]}));},
+    setTimer:(callback,delay)=>{const entry={callback,delay};timers.push(entry);return entry;},clearTimer:()=>{}});
+  assert.equal((await retryService.start(body,actor)).ok,true);
+  failClaim=true;
+  const retryResult=await timers.shift().callback();
+  assert.equal(retryResult.status,'research_error');
+  assert.equal(queuedDb.aiBookResearch.jobs[0].state,'queued');
+  assert.equal(networkCalls,0);
+  assert.equal(timers.length,1);
+  assert.equal(timers[0].delay,1000);
+  await timers.shift().callback();
+  assert.notEqual(queuedDb.aiBookResearch.jobs[0].state,'queued');
+  assert.ok(networkCalls>0);
+  retryService.stop();
   console.log('book AI research service tests passed');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
