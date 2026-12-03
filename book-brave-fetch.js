@@ -7,6 +7,7 @@ const dns=require('node:dns').promises;
 const {safeCoverUrl,publicIPv4}=require('./lib/cover-assets');
 const {normalizeIsbn,isValidIsbn,toIsbn13,normalizeLanguage}=require('./isbn-lookup-core-impl');
 const {narrativeDescription}=require('./book-brave-description');
+const {equivalentAuthorName}=require('./book-import-autonomy');
 
 function cleaned(value,max=600) {
   return String(value??'').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,max);
@@ -311,8 +312,10 @@ function parseResearchPage(html,target,url){
   const title=normalize(target.title),author=normalize(target.author);
   if(!title||!author)return null;
   const meta=metaFields(html),structured=jsonldBook(html);
-  if(base&&((base.confidence==='isbn')||
-    (sameWorkTitle(target.title,base.title,target.author)&&normalize(base.author)===author))){
+  // An exact ISBN cannot override a conflicting explicitly supplied author.
+  const sourceAuthorMatches=base?.author&&equivalentAuthorName(base.author,target.author);
+  if(base&&base.author&&!sourceAuthorMatches)return null;
+  if(base&&(base.confidence==='isbn'||(sameWorkTitle(target.title,base.title,target.author)&&sourceAuthorMatches))){
     const sourceTerms={};
     const values=x=>(Array.isArray(x)?x:[x]).map(asOne).filter(x=>typeof x==='string'&&x.trim()).slice(0,40);
     for(const [key,value] of Object.entries({

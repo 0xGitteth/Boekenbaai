@@ -16,6 +16,10 @@ async function main(){
   assert.equal(reserve(db,c,{tokens:100,now:time}).ok,true);
   assert.equal(reserve(db,{...c,models:['another-model']},{tokens:100,now:time}).ok,true);
   assert.equal(reserve(db,c,{tokens:100,now:time+10}).status,'quota');
+  const corrupted=JSON.parse(JSON.stringify(db));corrupted.aiResearchQuota.groq=null;
+  assert.equal(reserve(corrupted,c,{tokens:100,now:time}).status,'invalid_ledger');
+  const corruptedDate=JSON.parse(JSON.stringify(db));corruptedDate.aiResearchQuota.groq.day.key='invalid';
+  assert.equal(reserve(corruptedDate,c,{tokens:100,now:time}).status,'invalid_ledger');
   const restored=JSON.parse(JSON.stringify(db));
   assert.equal(reserve(restored,c,{tokens:100,now:time+60000}).ok,true);
   assert.equal(reserve(restored,{...c,quotaAccount:'changed'},{tokens:100,now:time+60001}).status,'invalid_ledger');
@@ -95,6 +99,10 @@ async function main(){
   assert.equal(parseResearchPage(reviewHtml.replace('door Testauteur','door Andere Auteur'),targetFor(book),'https://example.org/review'),null);
   assert.equal(parseResearchPage(reviewHtml.replace('Testboek door','Testboek 2 door'),targetFor(book),'https://example.org/review'),null);
   assert.equal(parseBookPage(reviewHtml,targetFor(book),'https://example.org/review'),null);
+  const wrongAuthor='<script type="application/ld+json">'+JSON.stringify({"@type":"Book",name:book.title,author:{name:'Andere Auteur'},isbn:book.metadataIsbn,description:'Dit boek heeft een beschrijving.'})+'</script>';
+  assert.ok(parseBookPage(wrongAuthor,targetFor(book),'https://example.org/wrong'));
+  assert.equal(parseResearchPage(wrongAuthor,targetFor(book),'https://example.org/wrong'),null);
+  assert.equal(prepareEvidence(book,[page,{...page,sourceUrl:'https://duplicate.example/book'}]).length,1);
   const reviewEvidence=prepareEvidence(book,[review]);
   const character=proposals(book,reviewEvidence,{claims:[{type:'character',label:'Een meisje dat van paarden houdt',relevance:'central',sourceId:'s1',quote:'een meisje dat dol is op paarden'}]});
   assert.equal(character[0].scope,'work');assert.equal(character[0].sourceKind,'analysis');
@@ -109,7 +117,7 @@ async function main(){
       return {ok:true,value:task.validate(claims),provider:'mock'};
     }}});
   assert.deepEqual(intents,['isbn','characters']);assert.equal(outcome.ok,true);
-  assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,2);
+  assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,1);
   assert.ok(!JSON.stringify(outcome).includes('verzonnen informatie'));
   console.log('book AI coordinator and knowledge tests passed');
 }

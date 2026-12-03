@@ -68,7 +68,7 @@ function prepareEvidence(book,pages){
   const target=targetFor(book);if(!target)return [];
   // Input pages must come from the server's guarded identity-verifying
   // original-page parser. This does not turn search snippets into evidence.
-  const result=[],seen=new Set();let remainingBytes=22000;
+  const result=[],seen=new Set(),seenContent=new Set();let remainingBytes=22000;
   for(const page of (Array.isArray(pages)?pages:[]).slice(0,12)){
     if(!page||!['isbn','title_author'].includes(page.confidence))continue;
     let url;try{url=new URL(page.sourceUrl);if(url.protocol!=='https:'||url.username||url.password)continue;}catch{continue;}
@@ -89,6 +89,10 @@ function prepareEvidence(book,pages){
       typeof page.researchText==='string'?page.researchText.slice(0,5000):''].filter(Boolean).join('\n').slice(0,5500);
     const byteCount=Buffer.byteLength(text,'utf8');
     if(!text.trim()||byteCount>remainingBytes)continue;
+    const contentKey=digest(norm(text));
+    // Identical publisher text copied to several shops is one piece of evidence.
+    if(seenContent.has(contentKey))continue;
+    seenContent.add(contentKey);
     remainingBytes-=byteCount;
     seen.add(url.href);
     result.push({id:'s'+(result.length+1),url:url.href,text,hash:digest(text),sourceKind:page.sourceKind==='analysis'?'analysis':'metadata',scope:page.confidence==='isbn'?'edition':'work'});

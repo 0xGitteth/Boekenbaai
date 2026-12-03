@@ -46,7 +46,7 @@ function reserve(db,c,{tokens,now=Date.now()}){
 function reserveBudget(db,c,{tokens,now=Date.now(),unit}){
   if(!keyValid(c?.id)||!keyValid(c?.quotaAccount)||!['tokens','microdollars','credits'].includes(unit)
     ||!['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth'].every(k=>cap(c.limits?.[k],1000000000))
-    ||!cap(tokens,200000)||!Number.isSafeInteger(now)||now<0||now>8640000000000000)
+    ||!cap(tokens,200000)||!Number.isSafeInteger(now)||now<0||now>253402300799999)
     return {ok:false,status:'not_configured'};
   const {day,month}=periods(now), limits=c.limits;
   const root=db.aiResearchQuota;
@@ -54,19 +54,26 @@ function reserveBudget(db,c,{tokens,now=Date.now(),unit}){
     return {ok:false,status:'invalid_ledger'};
   // One stable key per provider: changing models or credentials must not
   // silently reset usage. Account changes require a separate migration.
-  const prev=root&&Object.hasOwn(root,c.id)?root[c.id]:null;
-  if(prev&&(!Number.isSafeInteger(prev.lastAt)||now<prev.lastAt
-    ||prev.account!==c.quotaAccount||(prev.unit||'tokens')!==unit||!Array.isArray(prev.minute)
-    ||!prev.day||!prev.month||!['day','month'].every(k=>Number.isSafeInteger(prev[k].requests)
-      &&prev[k].requests>=0&&Number.isSafeInteger(prev[k].tokens)&&prev[k].tokens>=0
-      &&typeof prev[k].key==='string')
-    ||prev.minute.some(x=>!Number.isSafeInteger(x.at)||x.at>prev.lastAt||!cap(x.tokens,200000))))
-    return {ok:false,status:'invalid_ledger'};
+  const hasPrev=Boolean(root&&Object.hasOwn(root,c.id));
+  const prev=hasPrev?root[c.id]:null;
+  if(hasPrev){
+    if(!prev||typeof prev!=='object'||Array.isArray(prev)||!Number.isSafeInteger(prev.lastAt)
+      ||prev.lastAt<0||now<prev.lastAt||prev.account!==c.quotaAccount||(prev.unit||'tokens')!==unit
+      ||typeof prev.blocked!=='boolean'||!Array.isArray(prev.minute)||prev.minute.length>10000
+      ||!prev.day||!prev.month||!['day','month'].every(k=>Number.isSafeInteger(prev[k].requests)
+        &&prev[k].requests>=0&&Number.isSafeInteger(prev[k].tokens)&&prev[k].tokens>=0)
+      ||prev.minute.some(x=>!x||!Number.isSafeInteger(x.at)||x.at<0||x.at>prev.lastAt||!cap(x.tokens,200000)))
+      return {ok:false,status:'invalid_ledger'};
+    const expected=periods(prev.lastAt);
+    if(prev.day.key!==expected.day||prev.month.key!==expected.month
+      ||prev.day.requests>prev.month.requests||prev.day.tokens>prev.month.tokens)
+      return {ok:false,status:'invalid_ledger'};
+  }
   if(prev?.blocked===true)return {ok:false,status:'blocked'};
   const minute=(prev?.minute||[]).filter(x=>x.at>now-60000);
   const daily=prev?.day?.key===day?{...prev.day}:{key:day,requests:0,tokens:0};
   const monthly=prev?.month?.key===month?{...prev.month}:{key:month,requests:0,tokens:0};
-  if(minute.length+1>limits.requestsPerMinute||minute.reduce((n,x)=>n+x.tokens,0)+tokens>limits.tokensPerMinute
+  if(minute.length>=10000||minute.length+1>limits.requestsPerMinute||minute.reduce((n,x)=>n+x.tokens,0)+tokens>limits.tokensPerMinute
     ||daily.requests+1>limits.requestsPerDay||daily.tokens+tokens>limits.tokensPerDay
     ||monthly.requests+1>limits.requestsPerMonth||monthly.tokens+tokens>limits.tokensPerMonth)
     return {ok:false,status:'quota'};

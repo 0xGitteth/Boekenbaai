@@ -182,6 +182,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     panel.id='bb-ai-research-trial';
     const notice=make('p','hint','Bekijk de instellingen en resultaten van de AI-onderzoeksproef.');
     notice.setAttribute('role','status');
+    const feedback=make('p','hint');feedback.setAttribute('role','status');
     const refreshButton=button('Status vernieuwen');
     const providers=make('div','bb-review__brave-items');
     const form=make('div','bb-review__brave-items');
@@ -202,8 +203,9 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     }
     const start=button('AI-proef starten','btn btn--primary');start.disabled=true;
     const jobs=make('div','bb-review__brave-items');
+    form.hidden=true;
     form.append(bookSearch,bookSelect,formFields,make('p','hint','Alle verzoeken tellen mee voor de gekozen maxima. Alleen geverifieerde gratis configuraties worden gebruikt.'),start);
-    panel.append(make('summary','','AI-onderzoeksproef'),notice,refreshButton,providers,form,jobs);
+    panel.append(make('summary','','AI-onderzoeksproef'),notice,feedback,refreshButton,providers,form,jobs);
     parent.append(panel);
     let data=null,busy=false,poll=null,selectedBook='';
     const statusNames={queued:'Wacht op onderzoek',running:'Onderzoek bezig',review:'Voorstellen beoordelen',
@@ -267,8 +269,8 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             busy=true;approve.disabled=true;updateStart();
             try{
               await request(base+'/approve',{confirm:true,jobId:job.id,revision:job.reviewRevision,claimIds});
-              notice.textContent='Geselecteerde kennis opgeslagen. Bestaande boekgegevens zijn behouden.';
-            }catch(error){notice.textContent=error.message||'Opslaan mislukt.';}
+              feedback.textContent='Geselecteerde kennis opgeslagen. Bestaande boekgegevens zijn behouden.';
+            }catch(error){feedback.textContent=error.message||'Opslaan mislukt.';}
             finally{busy=false;await refresh();}
           });
           item.append(approve);
@@ -288,7 +290,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         providers.replaceChildren(make('p','hint',names.length?'Ingestelde diensten: '+names.join(', '):'Nog geen diensten ingesteld.'));
         form.hidden=!data.enabled;
         renderBooks();renderJobs();
-      }catch(error){notice.textContent=error.message||'AI-onderzoeksstatus kon niet worden geladen.';}
+      }catch(error){data=null;form.hidden=true;providers.replaceChildren();jobs.replaceChildren();notice.textContent=error.message||'AI-onderzoeksstatus kon niet worden geladen.';}
       finally{
         busy=false;refreshButton.disabled=false;updateStart();
         if(panel.open&&active())poll=setTimeout(()=>{poll=null;void refresh();},3000);
@@ -305,14 +307,14 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       const chosen={};
       for(const [key,input] of Object.entries(limits)){
         const n=Number(input.value);
-        if(!Number.isInteger(n)||n<1||n>Number(input.max)){notice.textContent='Controleer de opgegeven maxima.';return;}
+        if(!Number.isInteger(n)||n<1||n>Number(input.max)){feedback.textContent='Controleer de opgegeven maxima.';return;}
         chosen[key]=n;
       }
       if(!window.confirm('Start onderzoek naar '+book.title+' met maximaal '+chosen.maxSearchRequests+
         ' zoekverzoeken en '+chosen.maxAiRequests+' AI-verzoeken? Alleen gratis ingestelde diensten zijn toegestaan.'))return;
       busy=true;updateStart();
-      try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,limits:chosen});}
-      catch(error){notice.textContent=error.message||'Onderzoek starten mislukt.';}
+      try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,limits:chosen});feedback.textContent='Onderzoeksopdracht opgeslagen.';}
+      catch(error){feedback.textContent=error.message||'Onderzoek starten mislukt.';}
       finally{busy=false;await refresh();}
     });
     return {panel,refresh};
