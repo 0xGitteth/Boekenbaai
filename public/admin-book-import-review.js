@@ -309,7 +309,9 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
           row.append(label);
           const evidence=make('p','hint',claim.scope==='edition'?'Editiebron: ':'Inhoudelijke bron: ');
-          const link=sourceLink(claim);if(link)evidence.append(link);else evidence.append(document.createTextNode('Bron niet beschikbaar'));
+          const link=sourceLink(claim);if(link)evidence.append(link);
+          else if(claim.sourceProvider){const names={boekenbase:'BoekenBase',bureau_isbn:'Bureau ISBN',easycb:'EasyCB',google_books:'Google Books',open_library:'Open Library',isbnbarcode:'ISBNBarcode'};evidence.append(document.createTextNode(names[claim.sourceProvider]||'ISBN-bron'));}
+          else evidence.append(document.createTextNode('Bron niet beschikbaar'));
           row.append(evidence);
           if(checked)row.append(make('p','hint','Opgeslagen in de kennisdatabase'));
           else if(job.state==='review')checks.push({input,id:claim.id});

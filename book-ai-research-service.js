@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -223,7 +223,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null}={}
   if(!getLiveBook(db,job)){job.state='stale';job.error='stale_book';return {ok:false,status:'stale_book'};}
   if(!result||typeof result!=='object'){job.state='error';job.error='research_error';return {ok:false,status:'research_error'};}
   const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed')
-    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceHash])}));
+    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash])}));
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
   job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
@@ -316,6 +316,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       const coordinator=createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
+        cachedSources:cachedResearchSources(loadDb(),claim.book),
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
         resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
         reservePage:(url,revalidating)=>commit(db=>!stopped&&!paused()&&reservePageAttempt(db,claim.job,url,revalidating,now())),

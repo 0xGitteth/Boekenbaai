@@ -121,13 +121,15 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
-async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null}={}){
+async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
   if(!searcher||typeof searcher.search!=='function'||!Number.isInteger(maxQueries)||maxQueries<1||maxQueries>8
     ||!Number.isInteger(maxPages)||maxPages<1||maxPages>12)return {ok:false,status:'not_configured'};
   const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x))),attempts=[];
   const priorCompleted=resumeFrom?.completedSearches||0;
+  const cached=Array.isArray(cachedSources)?cachedSources.slice(0,6):[];
+  const allSources=()=>[...pages,...cached];
   const keep=p=>{
     if(!p||typeof p.sourceUrl!=='string'||urls.has(p.sourceUrl)||pages.length>=maxPages)return;
     // The guarded parser is responsible for matching the identity. Initial
@@ -159,7 +161,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   }
   let stop='query_limit';
   for(let i=used.size;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0;i++){
-    const intent=await nextIntent(target,pages,used,coordinator);
+    const intent=await nextIntent(target,allSources(),used,coordinator);
     if(!intent){stop='intents_exhausted';break;}
     used.add(intent);
     await checkpoint('search_started');
@@ -176,11 +178,11 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   // Search snippets never reach the AI evidence corpus or a durable result.
   // Source-page text stays in memory; return proposals with source refs only.
   await checkpoint('analysis_ready');
-  const evidence=prepareEvidence(book,pages);
-  if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,coverage:fields(pages)};
-  const analysis=await analyzeBook({book,pages,coordinator});
-  if(!analysis.ok)return {ok:false,status:'analysis_unavailable',attempts,coverage:fields(pages)};
-  return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,coverage:fields(pages),claims:analysis.value,
+  const evidence=prepareEvidence(book,allSources());
+  if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,coverage:fields(allSources())};
+  const analysis=await analyzeBook({book,pages:allSources(),coordinator});
+  if(!analysis.ok)return {ok:false,status:'analysis_unavailable',attempts,coverage:fields(allSources())};
+  return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,coverage:fields(allSources()),claims:analysis.value,
     analysisProvider:analysis.provider||null,sourceCount:evidence.length};
 }
 module.exports={INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};

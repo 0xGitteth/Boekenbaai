@@ -130,6 +130,25 @@ async function main(){
   const {updateFromPages}=require('../book-brave-page-apply');
   updateFromPages(oldWorker,{key:workKey(oldBook),bookIds:[oldBook.id]},[{...exact,publishedYear:2020,pageCount:300}]);
   assert.equal(oldBook.pageCount,undefined);assert.equal(oldBook.publishedYear,undefined);
+  const cachedDb=database(),cachedBook=cachedDb.books[0];
+  recordCheck(cachedDb,cachedBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,description:'Een verhaal over paarden en vriendschap.',tags:['Horses'],privateNote:'NEVER SEND THIS'}},{source:'boekenbase',now:new Date(now)});
+  const {cachedResearchSources,prepareEvidence}=require('../book-research-knowledge');
+  assert.equal(cachedResearchSources(cachedDb,cachedBook).length,1);
+  assert.ok(!JSON.stringify(cachedResearchSources(cachedDb,cachedBook)).includes('NEVER SEND THIS'));
+  assert.equal(prepareEvidence(cachedBook,cachedResearchSources(cachedDb,cachedBook))[0].provider,'boekenbase');
+  const cachedService=createResearchService({settings,loadDb:()=>cachedDb,commit:async fn=>fn(cachedDb),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url,options)=>{
+      if(url.includes('tavily'))return new Response(JSON.stringify({usage:{credits:1},results:[]}));
+      assert.ok(options.body.includes('paarden'));assert.ok(!options.body.includes('NEVER SEND THIS'));
+      return new Response(JSON.stringify({usage:{total_tokens:50},choices:[{message:{content:JSON.stringify({claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'paarden'}]})}}]}));
+    }});
+  assert.equal((await cachedService.start(body,actor)).ok,true);
+  assert.equal((await cachedService.runOnce()).state,'review');
+  const cachedJob=cachedService.status().jobs[0];
+  assert.equal(cachedJob.result.claims[0].sourceProvider,'boekenbase');
+  assert.equal(cachedJob.result.claims[0].sourceUrl,null);
+  assert.equal(cachedJob.used.pages,0);
+  assert.ok(!JSON.stringify(cachedDb.aiBookResearch).includes('Een verhaal over paarden en vriendschap.'));
   const autoDb=database(),autoBook=autoDb.books[0];
   const {safeEditionChanges,applySafeEditionChanges,importExistingEditionEvidence}=require('../book-ai-edition-evidence');
   recordCheck(autoDb,autoBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:300,publisher:'Uitgever',publishedYear:2020}},{source:'boekenbase',now:new Date(now)});

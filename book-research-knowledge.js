@@ -1,6 +1,8 @@
 'use strict';
 const {createHash}=require('node:crypto');
-const {isbnOf,workKey}=require('./book-free-metadata');
+const {isbnOf,workKey,usableFor}=require('./book-free-metadata');
+const {getCheck}=require('./book-enrichment-trial');
+const {SOURCE_ORDER}=require('./book-enrichment-sources');
 const {sameBookTitle,equivalentAuthorName}=require('./book-import-autonomy');
 const {CANONICAL_THEMES,EXACT_THEME_MAP,parseMultiValueField}=require('./book-theme-normalization');
 const {THEMES:ADVISOR_THEMES,SUBTOPICS:ADVISOR_PARENTS}=require('./student-choice-themes');
@@ -207,6 +209,26 @@ function pageMatchesTarget(target,page){
     &&(page.confidence==='isbn'?sameBookTitle(page.title,target.title)&&equivalentAuthorName(page.author,target.author)
       :norm(page.title)===norm(target.title)&&norm(page.author)===norm(target.author)));
 }
+// Read already checked, public bibliographic metadata without another
+// provider request. A named provider is provenance when no page URL exists.
+// Explicitly pick fields; do not copy source responses or the catalogue book.
+function cachedResearchSources(db,book){
+  const target=targetFor(book),out=[];
+  if(!target?.isbn||book.themesCleared===true)return out;
+  for(const provider of SOURCE_ORDER){
+    const check=getCheck(db,book,provider),m=check?.metadata;
+    if(check?.status!=='found'||!m?.author||!usableFor(book,m)
+      ||!equivalentAuthorName(m.author,target.author))continue;
+    const strings=value=>(Array.isArray(value)?value:[]).filter(x=>typeof x==='string'&&x.trim()).slice(0,30).map(x=>x.trim().slice(0,150));
+    const page={title:target.title,author:target.author,isbn:target.isbn,confidence:'isbn',
+      sourceProvider:provider,sourceUrl:sourceReference(m.sourceUrl),description:typeof m.description==='string'?m.description.slice(0,2500):'',
+      tags:strings(m.tags),sourceTerms:{subjects:strings(m.subjects),categories:strings(m.categories)},
+      publisher:typeof m.publisher==='string'?m.publisher.slice(0,250):'',pageCount:Number.isInteger(m.pageCount)?m.pageCount:null,
+      publishedYear:Number.isInteger(m.publishedYear)?m.publishedYear:null,language:typeof m.language==='string'?m.language.slice(0,40):''};
+    if(page.description||page.tags.length||page.sourceTerms.subjects.length||page.sourceTerms.categories.length)out.push(page);
+  }
+  return out;
+}
 function prepareEvidence(book,pages){
   const target=targetFor(book);if(!target)return [];
   // Input pages must come from the server's guarded identity-verifying
@@ -215,9 +237,10 @@ function prepareEvidence(book,pages){
   for(const page of (Array.isArray(pages)?pages:[]).slice(0,12)){
     if(!pageMatchesTarget(target,page))continue;
     const reference=sourceReference(page.sourceUrl);
-    if(!reference)continue;
-    const url=new URL(reference);
-    if(seen.has(url.href))continue;
+    const provider=page.confidence==='isbn'&&SOURCE_ORDER.includes(page.sourceProvider)?page.sourceProvider:null;
+    if(!reference&&!provider)continue;
+    const sourceKey=reference||'provider:'+provider;
+    if(seen.has(sourceKey))continue;
     // Another explicit ISBN is not evidence for this edition.
     const rawTerms=Object.values(page.sourceTerms||{}).flatMap(x=>Array.isArray(x)?x:[x]).filter(x=>typeof x==='string').slice(0,60).map(x=>x.slice(0,150));
     const text=[typeof page.description==='string'?page.description.slice(0,2500):'',
@@ -230,8 +253,8 @@ function prepareEvidence(book,pages){
     if(seenContent.has(contentKey))continue;
     seenContent.add(contentKey);
     remainingBytes-=byteCount;
-    seen.add(url.href);
-    result.push({id:'s'+(result.length+1),url:url.href,text,hash:digest(text),sourceKind:page.sourceKind==='analysis'?'analysis':'metadata',scope:page.confidence==='isbn'?'edition':'work'});
+    seen.add(sourceKey);
+    result.push({id:'s'+(result.length+1),url:reference,provider,text,hash:digest(text),sourceKind:page.sourceKind==='analysis'?'analysis':'metadata',scope:page.confidence==='isbn'?'edition':'work'});
   }
   return result;
 }
@@ -250,7 +273,7 @@ function proposals(book,evidence,output){
     const key=JSON.stringify([type,c?.id||norm(label),source.id]);
     if(seen.has(key))continue;seen.add(key);
     items.push({identity:workKey(book),type,label,conceptId:c?.id||null,relevance:claim.relevance,
-      sourceUrl:source.url,sourceHash:source.hash,quoteHash:digest(norm(claim.quote)),sourceKind:source.sourceKind,scope:source.scope,status:'proposed'});
+      sourceUrl:source.url,...(source.provider?{sourceProvider:source.provider}:{}),sourceHash:source.hash,quoteHash:digest(norm(claim.quote)),sourceKind:source.sourceKind,scope:source.scope,status:'proposed'});
   }
   return items;
 }
@@ -269,4 +292,4 @@ async function analyzeBook({book,pages,coordinator}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};
+module.exports={cachedResearchSources,approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};
