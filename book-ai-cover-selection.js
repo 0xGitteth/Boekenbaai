@@ -1,7 +1,7 @@
 'use strict';
 // Candidate provenance and local file metrics are separate from visual
 // identity. A valid high-resolution image is not proof of the correct cover.
-const {createHash}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const {workKey,usableFor}=require('./book-free-metadata');
 const {getCheck}=require('./book-enrichment-trial');
 const {SOURCE_ORDER}=require('./book-enrichment-sources');
@@ -247,12 +247,13 @@ function applyCoverUpgrade(db,store,book,prepared,now){
   if(!choice||choice.id!==prepared.id||!path||path[1]!==choice.contentHash)return null;
   const audit=store.autoCoverAudit??=[];
   if(!Array.isArray(audit)||audit.length>=10000)return null;
-  audit.push({bookId:book.id,identity:workKey(book),before:book.coverUrl,localBefore:book.localCoverUrl,
+  const auditId=randomUUID();
+  audit.push({id:auditId,bookId:book.id,identity:workKey(book),before:book.coverUrl,localBefore:book.localCoverUrl,
     after:choice.url,localAfter:prepared.localUrl,provider:choice.provider,contentHash:choice.contentHash,
     previousProvenance:book.importProvenance.fieldSources.coverUrl,comparison:prepared.comparison,appliedAt:now});
   book.coverUrl=choice.url;book.localCoverUrl=prepared.localUrl;book.coverCrop=null;
   book.importProvenance.fieldSources.coverUrl={sourceType:'metadata',sourceDetail:choice.provider};
-  return {url:choice.url,localUrl:prepared.localUrl,provider:choice.provider,contentHash:choice.contentHash,improved:true};
+  return {auditId,url:choice.url,localUrl:prepared.localUrl,provider:choice.provider,contentHash:choice.contentHash,improved:true};
 }
 function safeMissingCoverChoice(db,store,book){
   if(!targetFor(book)?.isbn||protectedCover(book)||book.coverUrl||book.localCoverUrl)return null;
@@ -281,13 +282,52 @@ function applyMissingCover(db,store,book,prepared,now){
   if(!path||path[1]!==choice.contentHash)return null;
   const audit=store.autoCoverAudit??=[];
   if(!Array.isArray(audit)||audit.length>=10000)return null;
-  audit.push({bookId:book.id,identity:workKey(book),before:book.coverUrl??null,localBefore:book.localCoverUrl??null,
+  const auditId=randomUUID();
+  audit.push({id:auditId,bookId:book.id,identity:workKey(book),before:book.coverUrl??null,localBefore:book.localCoverUrl??null,
     after:choice.url,localAfter:prepared.localUrl,provider:choice.provider,contentHash:choice.contentHash,
     previousProvenance:book.importProvenance?.fieldSources?.coverUrl||null,appliedAt:now});
   book.coverUrl=choice.url;book.localCoverUrl=prepared.localUrl;book.coverCrop=null;
   book.importProvenance??={};book.importProvenance.fieldSources??={};
   book.importProvenance.fieldSources.coverUrl={sourceType:'metadata',sourceDetail:choice.provider};
-  return {url:choice.url,localUrl:prepared.localUrl,provider:choice.provider,contentHash:choice.contentHash};
+  return {auditId,url:choice.url,localUrl:prepared.localUrl,provider:choice.provider,contentHash:choice.contentHash};
 }
-module.exports={upgradeBaseline,primaryUpgradeCandidates,validatePair,compareCoverPair,upgradeQualityProven,safeUpgradeChoice,applyCoverUpgrade,safeMissingCoverChoice,applyMissingCover,safeImageReference,protectedCover,pageCoverCandidates,existingCoverCandidates,mergeCoverCandidates,importCoverCandidates,
+// Retain original locally validated files while a live automatic change
+// might still be restored. Historical entries without IDs are retained too.
+function retainedCoverUrls(db){
+  const entries=db.aiBookResearch?.autoCoverAudit;
+  if(!Array.isArray(entries))return [];
+  return [...new Set(entries.filter(x=>x&&!x.rolledBackAt&&typeof x.localBefore==='string'&&LOCAL_PATH.test(x.localBefore)).map(x=>x.localBefore))];
+}
+function latestCoverAudits(store){
+  const entries=store?.autoCoverAudit;
+  if(!Array.isArray(entries))return [];
+  const seen=new Set(),out=[];
+  for(let i=entries.length-1;i>=0;i--){
+    const entry=entries[i];
+    if(!entry||seen.has(entry.bookId))continue;
+    seen.add(entry.bookId);
+    if(entry.id&&!entry.rolledBackAt)out.push(entry);
+  }
+  return out;
+}
+function coverUndoMatches(book,entry){
+  if(!book||!entry||!targetFor(book)?.isbn||workKey(book)!==entry.identity||protectedCover(book)
+    ||book.coverUrl!==entry.after||book.localCoverUrl!==entry.localAfter||book.coverCrop
+    ||book.rejectedCoverSource===book.coverUrl)return false;
+  const source=book.importProvenance?.fieldSources?.coverUrl;
+  return source?.sourceType==='metadata'&&source.sourceDetail===entry.provider
+    &&(!entry.before&&!entry.localBefore||Boolean(safeImageReference(entry.before)&&typeof entry.localBefore==='string'&&LOCAL_PATH.test(entry.localBefore)));
+}
+function restoreAutoCover(book,entry,actorId,now){
+  if(!coverUndoMatches(book,entry))return false;
+  book.coverUrl=entry.before??'';book.localCoverUrl=entry.localBefore??'';book.coverCrop=null;
+  delete book.rejectedCoverSource;
+  book.importProvenance??={};book.importProvenance.fieldSources??={};
+  // This is an explicit manual correction. Protect the restored (even
+  // intentionally empty) cover from being immediately applied again.
+  book.importProvenance.fieldSources.coverUrl={sourceType:'manual',sourceDetail:'ai_cover_rollback'};
+  entry.rolledBackAt=now;entry.rolledBackBy=actorId;
+  return true;
+}
+module.exports={retainedCoverUrls,latestCoverAudits,coverUndoMatches,restoreAutoCover,upgradeBaseline,primaryUpgradeCandidates,validatePair,compareCoverPair,upgradeQualityProven,safeUpgradeChoice,applyCoverUpgrade,safeMissingCoverChoice,applyMissingCover,safeImageReference,protectedCover,pageCoverCandidates,existingCoverCandidates,mergeCoverCandidates,importCoverCandidates,
   measureCover,validateVision,assessVision,pendingCandidate,recordAssessment,recordVision,coverView};
