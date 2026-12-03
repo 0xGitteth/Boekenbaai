@@ -42,6 +42,9 @@ async function main(){
     }});
   const result=await coordinator.ask({system:'test',input:'public metadata',validate:x=>x.ok?x:null});
   assert.equal(result.ok,true);assert.equal(result.provider,'cloudflare');assert.equal(calls.length,2);
+  assert.deepEqual(result.metrics.map(x=>[x.provider,x.model,x.status,x.reportedTokens]),[['groq','test-model','rate_limited',null],['cloudflare','@cf/test/model','ok',30]]);
+  assert.ok(result.metrics.every(x=>x.reservedTokens>=30&&x.elapsedMs>=0));
+  assert.ok(!JSON.stringify(result.metrics).includes('mock-only'));
   assert.equal(calls[0].body.max_completion_tokens,1000);assert.equal(calls[1].body.max_tokens,1000);
   assert.ok(!JSON.stringify(state).includes('mock-only'));
   const failed=createCoordinator({providers:[c],commit:async()=>{throw Error('disk');},fetchImpl:async()=>{throw Error('unexpected network');}});
