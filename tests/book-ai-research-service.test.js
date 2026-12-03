@@ -506,6 +506,7 @@ async function main(){
   assert.equal(benchJob.result.analysisModel,'second');assert.equal(benchJob.result.benchmarkMetrics[0].reportedTokens,40);
   assert.equal(benchJob.result.claims[0].conceptId,'horses');
   assert.deepEqual(benchDb.books[0],beforeBenchBook);assert.deepEqual(benchDb.aiBookResearch.knowledge,{});
+  assert.equal(benchService.previewBatch({maxBooks:1,limits:body.limits},actor).books[0].bookId,book.id,'benchmark must not suppress normal collection research');
   assert.equal((await benchService.approveClaims({jobId:benchJob.id,revision:benchJob.reviewRevision,claimIds:[benchJob.result.claims[0].id],confirm:true},actor)).status,'stale_review');
   assert.equal((await benchService.start(benchInput,actor)).ok,true);
   recordCheck(benchDb,benchBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,tags:['Baking']}},{source:'easycb',now:new Date(now)});
