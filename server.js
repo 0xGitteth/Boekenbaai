@@ -21,6 +21,7 @@ const {createEnrichmentSources}=require('./book-enrichment-sources');
 const {createSourceGate}=require('./book-enrichment-source-gate');
 const {createCollectionWorker}=require('./book-enrichment-collection-worker');
 const {createResearchService}=require('./book-ai-research-service');
+const {retainedCoverUrls}=require('./book-ai-cover-selection');
 const {researchTopicProjection,researchTopicMatches}=require('./book-research-knowledge');
 const {startRun,cancelRun,pauseRun,resumeRun,runStatus,applyRun}=require('./book-enrichment-collection');
 const {report:enrichmentReport,details:enrichmentDetails}=require('./book-enrichment-report');
@@ -352,7 +353,7 @@ function runCoverGarbageCollection() {
     const result = coverAssets.cleanupUnreferenced(() => {
       const persisted = readJsonSnapshot(DATA_PATH);
       if (!Array.isArray(persisted.books)) throw Error('cover_references_invalid');
-      return persisted.books.map(book => book?.localCoverUrl).filter(Boolean);
+      return [...persisted.books.map(book => book?.localCoverUrl).filter(Boolean),...retainedCoverUrls(persisted)];
     });
     if (result.removed) console.info(`Ongebruikte boekomslagen opgeruimd: ${result.removed}`);
   } catch (error) {
@@ -5640,7 +5641,7 @@ async function handleApi(req, res, requestUrl) {
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
       return sendJson(res,200,aiResearchService.status());
     }
-    if([aiResearchRoot+'/start',aiResearchRoot+'/resume',aiResearchRoot+'/approve',aiResearchRoot+'/batch/preview',aiResearchRoot+'/batch/start',aiResearchRoot+'/batch/control'].includes(requestUrl.pathname)&&req.method==='POST'){
+    if([aiResearchRoot+'/start',aiResearchRoot+'/resume',aiResearchRoot+'/approve',aiResearchRoot+'/cover/rollback',aiResearchRoot+'/batch/preview',aiResearchRoot+'/batch/start',aiResearchRoot+'/batch/control'].includes(requestUrl.pathname)&&req.method==='POST'){
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
       if(!authSecurityForPin.isSameOriginMutation(req,
         authSecurityForPin.getExpectedOrigin(req,process.env.BOEKENBAAI_PUBLIC_URL||'')))
@@ -5649,6 +5650,7 @@ async function handleApi(req, res, requestUrl) {
       const result=requestUrl.pathname===aiResearchRoot+'/batch/preview'?aiResearchService.previewBatch(body,user.id)
         :requestUrl.pathname===aiResearchRoot+'/batch/start'?await aiResearchService.startBatch(body,user.id)
         :requestUrl.pathname===aiResearchRoot+'/batch/control'?await aiResearchService.controlBatch(body,user.id)
+        :requestUrl.pathname===aiResearchRoot+'/cover/rollback'?await aiResearchService.rollbackCover(body,user.id)
         :requestUrl.pathname===aiResearchRoot+'/start'?await aiResearchService.start(body,user.id)
         :requestUrl.pathname.endsWith('/resume')?await aiResearchService.resume(body,user.id)
         :await aiResearchService.approveClaims(body,user.id);
@@ -5656,6 +5658,8 @@ async function handleApi(req, res, requestUrl) {
         not_configured:'Gratis AI- en zoekdiensten zijn nog niet ingesteld.',
         stale_book:'Het boek is gewijzigd. Vernieuw het overzicht.',
         stale_review:'De gegevens zijn gewijzigd. Vernieuw de voorstellen.',
+        stale_cover:'De omslag of boekgegevens zijn gewijzigd. Vernieuw het overzicht.',
+        cover_asset_missing:'Het oorspronkelijke omslagbestand is niet meer beschikbaar. Er is niets gewijzigd.',
         stale_job:'Het onderzoek is gewijzigd. Vernieuw het overzicht.',
         stale_plan:'De collectiekeuze of voortgang is gewijzigd. Vernieuw het overzicht en bereken opnieuw.',
         no_books:'Er zijn geen nieuwe geschikte titels voor deze reeks.',
