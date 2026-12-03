@@ -268,12 +268,13 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           }
           item.append(detail);
         }
+        if(job.result?.autoCover)item.append(make('p','hint','Ontbrekende omslag automatisch toegevoegd en lokaal opgeslagen.'));
         if(job.covers?.candidates?.length){
           const detail=make('div','bb-review__brave-items');
           detail.append(make('h6','','Omslagkandidaten'),
-            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Beeldkwaliteit en visuele overeenstemming worden afzonderlijk beoordeeld. Er wordt nog niets automatisch vervangen.'),
+            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Beeldkwaliteit en visuele overeenstemming worden afzonderlijk beoordeeld. Bestaande omslagen worden niet automatisch vervangen.'),
             make('p','hint','Bestanden beoordeeld: '+(job.used?.covers||0)+' / '+(job.limits.maxCoverCandidates||0)));
-          if(job.covers.visualConflict)detail.append(make('p','hint','Meerdere verschillende passende ontwerpen. De exacte uitvoering is onzeker.'));
+          if(job.covers.visualConflict)detail.append(make('p','hint','Meerdere verschillende afbeeldingsbestanden komen in aanmerking. De exacte uitvoering is onzeker.'));
           for(const candidate of job.covers.candidates){
             const measured=candidate.assessment?.status==='measured',m=candidate.assessment;
             const label=candidate.current?'Huidige omslag':candidate.duplicate?'Dubbel bestand':candidate.qualityRank?'Resolutierang '+candidate.qualityRank:'Kandidaat';
