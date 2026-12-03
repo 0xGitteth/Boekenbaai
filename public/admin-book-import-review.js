@@ -312,6 +312,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           make('p','hint','Zoekverzoeken: '+(job.used?.search||0)+' / '+job.limits.maxSearchRequests+
             ' · AI-verzoeken: '+(job.used?.ai||0)+' / '+job.limits.maxAiRequests));
         if(job.result)item.append(make('p','hint',(job.result.sourceCount||0)+' bruikbare inhoudelijke bronnen.'));
+        if(job.result?.autoKnowledge?.length)item.append(make('p','hint','Automatisch opgeslagen trefwoorden uit gecontroleerde ISBN-bronnen (aanwezig, niet automatisch hoofdthema): '+job.result.autoKnowledge.map(x=>x.label).join(', ')));
         for(const change of job.result?.autoEdition||[])item.append(make('p','hint','Automatisch aangevuld: '+({pageCount:'paginatal',publisher:'uitgever',publishedYear:'uitgavejaar',language:'taal'}[change.field]||change.field)+' = '+change.after));
         if(job.checkpoint)item.append(make('p','hint','Bronpogingen: '+(job.used?.pages??job.checkpoint.pageAttempts)+' / '+job.limits.maxPages+' · Zoekrichtingen gestart: '+job.checkpoint.intents.length));
         const editionLabels={pageCount:'Paginatal',publisher:'Uitgever',publishedYear:'Uitgavejaar',language:'Taal'};

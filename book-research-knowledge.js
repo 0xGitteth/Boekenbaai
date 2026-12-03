@@ -229,6 +229,33 @@ function cachedResearchSources(db,book){
   }
   return out;
 }
+// An explicit keyword/subject from a current primary exact-ISBN record
+// already constitutes evidence that a known concept is present. It is not
+// evidence of centrality, plot details or the relevance of a genre category.
+// Keep this path deterministic and independent of generative output.
+function verifiedStructuredConcepts(db,book){
+  if(book?.catalogHidden===true||book?.themesCleared===true
+    ||book?.importProvenance?.fieldSources?.enrichmentTags?.sourceType==='manual')return [];
+  const manualTheme=Array.isArray(book?.manualThemes)&&book.manualThemes.length
+    ||book?.importProvenance?.fieldSources?.themes?.sourceType==='manual';
+  const claims=new Map();
+  for(const page of cachedResearchSources(db,book)){
+    if(!['boekenbase','easycb'].includes(page.sourceProvider))continue;
+    for(const value of [...page.tags,...page.sourceTerms.subjects]){
+      const concept=conceptFor(value);
+      if(!concept||!['subject','theme','genre','activity','motif','story_element'].includes(concept.type)
+        ||(manualTheme&&concept.type==='theme'))continue;
+      const key=concept.id+'\0'+page.sourceProvider;
+      if(claims.has(key))continue;
+      const hash=digest(JSON.stringify([page.sourceProvider,page.isbn,concept.id,norm(value)]));
+      claims.set(key,{identity:workKey(book),type:concept.type,label:concept.label,conceptId:concept.id,
+        relevance:'present',sourceProvider:page.sourceProvider,sourceUrl:page.sourceUrl,sourceHash:hash,
+        quoteHash:digest(norm(value)),sourceKind:'metadata',scope:'edition',status:'approved',
+        approvalMode:'structured_metadata'});
+    }
+  }
+  return [...claims.values()].slice(0,40);
+}
 function prepareEvidence(book,pages){
   const target=targetFor(book);if(!target)return [];
   // Input pages must come from the server's guarded identity-verifying
@@ -292,4 +319,4 @@ async function analyzeBook({book,pages,coordinator}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={cachedResearchSources,approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};
+module.exports={verifiedStructuredConcepts,cachedResearchSources,approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};

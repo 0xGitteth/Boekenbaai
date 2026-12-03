@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -29,7 +29,7 @@ function readResearchConfig(env=process.env){
   };
   const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
   return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,
-    autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',autoCoverUpgrade:env.BOEKENBAAI_AI_AUTO_COVER_UPGRADE==='true',error:null};
+    autoKnowledge:env.BOEKENBAAI_AI_AUTO_KNOWLEDGE==='true',autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',autoCoverUpgrade:env.BOEKENBAAI_AI_AUTO_COVER_UPGRADE==='true',error:null};
 }
 function activeAdmin(db,id){
   return typeof id==='string'&&Boolean((db.users||[]).find(u=>u.id===id&&u.role==='admin'
@@ -318,7 +318,22 @@ function finishCoverVision(db,claim,id,contentHash,result,now){
   const book=getLiveBook(db,job);
   return Boolean(book&&recordVision(s,book,id,contentHash,result,now));
 }
-function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null,coverComparison=null}={}){
+function applyStructuredKnowledge(db,s,book,now){
+  const key=digest(workKey(book)),existing=s.knowledge[key]||{identity:workKey(book),claims:[]};
+  if(existing.identity!==workKey(book)||!Array.isArray(existing.claims))return [];
+  const merged=new Map(existing.claims.map(c=>[c.id,c])),added=[];
+  const existingConcepts=new Set(existing.claims.filter(c=>c.status==='approved'&&c.conceptId).map(c=>c.conceptId));
+  for(const claim of verifiedStructuredConcepts(db,book)){
+    if(existingConcepts.has(claim.conceptId)||merged.size>=200)continue;
+    const id=digest(['structured_metadata',claim.conceptId,claim.sourceProvider,claim.sourceHash]);
+    const entry={...claim,id,approvedAt:now};
+    merged.set(id,entry);existingConcepts.add(claim.conceptId);
+    added.push({id,label:claim.label,type:claim.type,sourceProvider:claim.sourceProvider,relevance:claim.relevance});
+  }
+  if(added.length)s.knowledge[key]={identity:workKey(book),claims:[...merged.values()]};
+  return added;
+}
+function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,preparedCover=null,coverComparison=null}={}){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return {ok:false,status:'stale_job'};
   delete job.lease;delete job.leaseUntil;job.finishedAt=now;
@@ -336,6 +351,10 @@ function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null,cov
     const book=getLiveBook(db,job);
     job.result.autoEdition=applySafeEditionChanges(db,store(db),book,now);
     job.revision=bookRevision(book);
+  }
+  if(autoKnowledge){
+    const book=getLiveBook(db,job);
+    if(book)job.result.autoKnowledge=applyStructuredKnowledge(db,store(db),book,now);
   }
   if(coverComparison)job.result.coverComparison=coverComparison;
   if(preparedCover){
@@ -517,6 +536,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       }
       return await commit(db=>finishJob(db,claim.job,result,now(),{
         coverComparison,
+        autoKnowledge:settings.autoKnowledge===true&&!stopped&&!paused(),
         autoEdition:settings.autoEdition===true&&!stopped&&!paused(),
         preparedCover:!stopped&&!paused()&&preparedCover&&hasCoverAsset(preparedCover.localUrl)
           &&(!preparedCover.comparison||hasCoverAsset(preparedCover.baseline.localUrl))?preparedCover:null
@@ -546,4 +566,4 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   return {status,start,resume,previewBatch,startBatch,controlBatch,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
 module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,collectionPlan,enqueueCollection,changeBatch,batchView,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveCoverAssessment,finishCoverAssessment,finishCoverVision,finishJob,resumeJob,
-  approve,approvedKnowledge,createResearchService};
+  approve,approvedKnowledge,applyStructuredKnowledge,createResearchService};
