@@ -103,6 +103,27 @@ async function main(){
   assert.equal(measureCover(Buffer.from('not image')).status,'invalid');
   assert.equal(protectedCover({...book,coverCrop:{x:1}}),true);
   assert.equal(protectedCover({...book,importProvenance:{fieldSources:{coverUrl:{sourceType:'manual'}}}}),true);
+  const {validateVision,assessVision}=require('../book-ai-cover-selection');
+  const front={side:'front',title:book.title,author:book.author,visibleIsbn:'',flags:[],uncertain:false};
+  assert.equal(validateVision(book,front).visualStatus,'consistent_front');
+  assert.equal(validateVision(book,{...front,side:'back'}).visualStatus,'rejected');
+  assert.equal(validateVision(book,{...front,title:'Ander boek'}).visualStatus,'rejected');
+  assert.equal(validateVision(book,{...front,visibleIsbn:'9789048863228'}).visualStatus,'rejected');
+  assert.equal(validateVision(book,{...front,title:''}).visualStatus,'uncertain');
+  assert.equal(validateVision(book,{...front,flags:['invented'] }),null);
+  const visionDb={},visionCalls=[];
+  const {createCoordinator}=require('../book-ai-coordinator');
+  const visionCoordinator=createCoordinator({providers:[{...ai,visionModels:['mock'],visionInputTokenCeiling:10000}],commit:async fn=>fn(visionDb),now:()=>now,fetchImpl:async(url,options)=>{
+    const payload=JSON.parse(options.body);visionCalls.push(payload);
+    assert.ok(payload.messages[1].content[1].image_url.url.startsWith('data:image/png;base64,'));
+    assert.ok(!options.body.includes('PRIVATE-COPY')&&!options.body.includes('private-learner'));
+    assert.ok(visionDb.aiResearchQuota.groq.day.tokens>=10000);
+    return new Response(JSON.stringify({usage:{total_tokens:500},choices:[{message:{content:JSON.stringify(front)}}]}));
+  }});
+  const visual=await assessVision(book,fixture,visionCoordinator);assert.equal(visual.value.visualStatus,'consistent_front');
+  assert.equal(visionCalls.length,1);
+  const noVision=createCoordinator({providers:[ai],commit:async()=>{throw Error('must not reserve for text-only model');},fetchImpl:async()=>{throw Error('must not call');}});
+  assert.equal((await assessVision(book,fixture,noVision)).ok,false);
   const coverDownloads=[];
   const coverService=createResearchService({settings,loadDb:()=>coverDb,commit:async fn=>fn(coverDb),now:()=>now,autoSchedule:false,
     fetchImpl:async(url)=>url.includes('tavily')?new Response(JSON.stringify({usage:{credits:1},results:[]})):
@@ -123,6 +144,12 @@ async function main(){
   assert.equal(covers.candidates[0].visualStatus,'unverified');
   assert.ok(!JSON.stringify(coverDb.aiBookResearch).includes(fixture.toString('base64')));
   assert.equal(coverService.status().jobs[0].used.covers,2);
+  const {recordVision}=require('../book-ai-cover-selection');
+  const chosen=covers.candidates[0];
+  assert.equal(recordVision(coverDb.aiBookResearch,coverBook,chosen.id,'bad',visual,now),false);
+  assert.equal(recordVision(coverDb.aiBookResearch,coverBook,chosen.id,chosen.assessment.contentHash,visual,now),true);
+  assert.equal(coverView(coverDb.aiBookResearch,coverBook).suggestedId,chosen.id);
+  assert.equal(coverView(coverDb.aiBookResearch,{...coverBook,coverCrop:{x:1}}).suggestedId,null);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const claim=claimJob(stale,now);assert.ok(claim);
   stale.books[0].title='Ander boek';

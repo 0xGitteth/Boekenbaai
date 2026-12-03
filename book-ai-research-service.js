@@ -5,7 +5,7 @@ const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinato
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
 const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView}=require('./book-ai-edition-evidence');
-const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,pendingCandidate,recordAssessment,coverView}=require('./book-ai-cover-selection');
+const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
 const MAX_JOBS=30,LEASE_MS=10*60*1000;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -37,7 +37,7 @@ function activeAdmin(db,id){
 }
 function bookRevision(book){
   return digest([book.id,workKey(book),book.themesCleared===true,book.description,book.manualThemes,
-    book.tags,book.publisher,book.pageCount,book.language,book.publishedYear,book.importProvenance?.fieldSources]);
+    book.tags,book.publisher,book.pageCount,book.language,book.publishedYear,book.coverUrl,book.localCoverUrl,book.coverCrop,book.importProvenance?.fieldSources]);
 }
 function eligible(book){return Boolean(targetFor(book)&&book.themesCleared!==true);}
 function store(db,create=false){
@@ -206,6 +206,12 @@ function finishCoverAssessment(db,claim,id,result,now){
   const book=getLiveBook(db,job);if(!book)return false;
   return recordAssessment(s,book,id,result,now);
 }
+function finishCoverVision(db,claim,id,contentHash,result,now){
+  const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!job.coverAttemptIds?.includes(id))return false;
+  const book=getLiveBook(db,job);
+  return Boolean(book&&recordVision(s,book,id,contentHash,result,now));
+}
 function finishJob(db,claim,result,now){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return {ok:false,status:'stale_job'};
@@ -308,11 +314,15 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       for(let i=0;i<(claim.job.limits.maxCoverCandidates||0);i++){
         const candidate=await commit(db=>stopped||paused()?null:reserveCoverAssessment(db,claim.job,now()));
         if(!candidate)break;
-        let assessment;
-        try{assessment=measureCover(await coverDownloader(candidate.url));}
+        let assessment,buffer;
+        try{buffer=await coverDownloader(candidate.url);assessment=measureCover(buffer);}
         catch{assessment={status:'unavailable'};}
         const saved=await commit(db=>finishCoverAssessment(db,claim.job,candidate.id,assessment,now()));
         if(!saved)break;
+        if(assessment.status==='measured'&&!stopped&&!paused()&&settings.ai.some(c=>c.visionModels?.length)){
+          const vision=await assessVision(claim.book,buffer,coordinator);
+          if(vision.ok&&!await commit(db=>finishCoverVision(db,claim.job,candidate.id,assessment.contentHash,vision,now())))break;
+        }
       }
       return await commit(db=>finishJob(db,claim.job,result,now()));
     }catch{
@@ -333,5 +343,5 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   }
   return {status,start,resume,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
-module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveCoverAssessment,finishCoverAssessment,finishJob,resumeJob,
+module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveCoverAssessment,finishCoverAssessment,finishCoverVision,finishJob,resumeJob,
   approve,approvedKnowledge,createResearchService};

@@ -270,12 +270,15 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(job.covers?.candidates?.length){
           const detail=make('div','bb-review__brave-items');
           detail.append(make('h6','','Omslagkandidaten'),
-            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Rangschikking op gemeten resolutie, niet op bevestigde visuele editie. Er wordt nog niets vervangen.'),
+            make('p','hint',job.covers.protected?'Huidige handmatig gekozen of aangepaste omslag blijft beschermd.':'Beeldkwaliteit en visuele overeenstemming worden afzonderlijk beoordeeld. Er wordt nog niets automatisch vervangen.'),
             make('p','hint','Bestanden beoordeeld: '+(job.used?.covers||0)+' / '+(job.limits.maxCoverCandidates||0)));
+          if(job.covers.visualConflict)detail.append(make('p','hint','Meerdere verschillende passende ontwerpen. De exacte uitvoering is onzeker.'));
           for(const candidate of job.covers.candidates){
             const measured=candidate.assessment?.status==='measured',m=candidate.assessment;
             const label=candidate.current?'Huidige omslag':candidate.duplicate?'Dubbel bestand':candidate.qualityRank?'Resolutierang '+candidate.qualityRank:'Kandidaat';
-            const row=make('p','hint',label+' · '+(measured?m.width+' × '+m.height+' pixels':m?.status==='invalid'?'Ongeldig of te klein':m?.status==='unavailable'?'Niet bereikbaar':'Nog niet gemeten')+' · Visuele identiteit onbevestigd · ');
+            const row=make('p','hint',label+' · '+(measured?m.width+' × '+m.height+' pixels':m?.status==='invalid'?'Ongeldig of te klein':m?.status==='unavailable'?'Niet bereikbaar':'Nog niet gemeten')+' · '+({consistent_front:'Voorkant komt visueel overeen',rejected:'Visueel afgewezen',uncertain:'Visueel onzeker',unverified:'Visuele identiteit onbevestigd'})[candidate.visualStatus||'unverified']+' · ');
+            if(candidate.id===job.covers.suggestedId)row.append(document.createTextNode('Voorkeursvoorstel · '));
+            if(candidate.vision?.flags?.length){const flagNames={watermark:'watermerk',price_sticker:'prijssticker',cropped:'bijsnijding',skewed:'scheef',damaged:'beschadigd',blurred:'onscherp',border:'rand',placeholder:'placeholder'};row.append(document.createTextNode(candidate.vision.flags.map(f=>flagNames[f]||f).join(', ')+' · '));}
             const link=sourceLink({sourceUrl:candidate.url});if(link)row.append(link);
             detail.append(row);
           }

@@ -1,5 +1,6 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
+const {usableDimensions}=require('./lib/cover-dimensions');
 
 // A reservation is charged before the request, never refunded on timeout,
 // error or restart. Limits apply to the entire provider account, including
@@ -32,6 +33,8 @@ function validConfig(c){
     &&keyValid(c.quotaAccount)&&Array.isArray(c.models)&&c.models.length>0&&c.models.length<=20
     &&c.models.every(m=>typeof m==='string'&&/^[a-z0-9@][a-z0-9@._:/-]{0,150}$/i.test(m))
     &&new Set(c.models).size===c.models.length
+    &&(c.visionModels===undefined||(Array.isArray(c.visionModels)&&c.visionModels.every(m=>c.models.includes(m))
+      &&new Set(c.visionModels).size===c.visionModels.length&&cap(c.visionInputTokenCeiling,150000)))
     &&(c.id!=='cloudflare'||c.models.every(m=>m.startsWith('@cf/')))
     &&(c.id!=='openrouter'||c.models.every(m=>m.endsWith(':free')&&m!=='openrouter/free'))
     &&['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth']
@@ -109,7 +112,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
   // commit must atomically lock/read/write the database and return only
   // after persistence; use the existing database-write coordinator.
-  async function ask({system,input,maxOutputTokens=1000,validate,purpose='analysis'}={}){
+  async function ask({system,input,maxOutputTokens=1000,validate,purpose='analysis',image=null}={}){
     if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
       ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
     // Conservative byte-based input reservation plus protocol overhead.
@@ -117,18 +120,30 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
     // disables the account. Provider-side limits remain essential.
     const tokens=Buffer.byteLength(system,'utf8')+Buffer.byteLength(input,'utf8')+1024+maxOutputTokens;
     if(tokens>50000)return {ok:false,status:'input_too_large'};
+    let imageData=null;
+    if(image!==null){
+      if(purpose!=='cover_vision'||!Buffer.isBuffer(image)||image.length>2*1024*1024)return {ok:false,status:'invalid_image'};
+      const d=usableDimensions(image);
+      if(!d||!['jpg','png','webp'].includes(d.format))return {ok:false,status:'invalid_image'};
+      imageData='data:image/'+(d.format==='jpg'?'jpeg':d.format)+';base64,'+image.toString('base64');
+    }
     const attempts=[];
     for(const c of providers){
       if(!validConfig(c))continue;
       for(const model of c.models){
+        if(imageData&&!c.visionModels?.includes(model))continue;
+        // Account-specific upper bound for image token accounting must be
+        // verified before enabling vision. The shared provider ledger is used.
+        const requestTokens=tokens+(imageData?c.visionInputTokenCeiling:0);
+        if(requestTokens>200000)continue;
         let permit;
-        try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens,now:now()}),purpose));}
+        try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,now:now()}),purpose));}
         catch{return {ok:false,status:'ledger_unavailable',attempts};}
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
         let outcome='invalid_response',mustBlock=false;
         try{
-          const body={model,messages:[{role:'system',content:system},{role:'user',content:input}],
+          const body={model,messages:[{role:'system',content:system},{role:'user',content:imageData?[{type:'text',text:input},{type:'image_url',image_url:{url:imageData}}]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
