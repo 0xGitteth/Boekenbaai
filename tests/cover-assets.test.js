@@ -250,6 +250,15 @@ async function main() {
     const protectedSweep = store.cleanupUnreferenced(() => [first]);
     assert.equal(protectedSweep.removed, 0);
     assert.equal(store.hasAsset(first), true);
+    // An automatic replacement has removed the original book reference;
+    // its durable audit record is now the only reference to the old bytes.
+    const {retainedCoverUrls}=require('../book-ai-cover-selection');
+    const auditDb={books:[],aiBookResearch:{autoCoverAudit:[{localBefore:first,appliedAt:Date.now()}]}};
+    const auditSweep=store.cleanupUnreferenced(()=>retainedCoverUrls(auditDb));
+    assert.equal(auditSweep.removed,0);
+    assert.deepEqual(store.readBuffer(first),PNG);
+    auditDb.aiBookResearch.autoCoverAudit[0].rolledBackAt=Date.now();
+    assert.deepEqual(retainedCoverUrls(auditDb),[]);
     const abandonedTmp = path.join(root, 'covers', '.' + crypto.randomUUID() + '.tmp');
     fs.writeFileSync(abandonedTmp, PNG);
     fs.utimesSync(abandonedTmp, old, old);
