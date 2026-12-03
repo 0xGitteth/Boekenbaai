@@ -5660,6 +5660,8 @@ async function handleApi(req, res, requestUrl) {
         stale_review:'De gegevens zijn gewijzigd. Vernieuw de voorstellen.',
         stale_cover:'De omslag of boekgegevens zijn gewijzigd. Vernieuw het overzicht.',
         cover_asset_missing:'Het oorspronkelijke omslagbestand is niet meer beschikbaar. Er is niets gewijzigd.',
+        invalid_benchmark_model:'Dit AI-model is niet ingesteld voor gratis verwerking.',
+        no_benchmark_evidence:'Voor dit boek zijn nog geen bruikbare gecontroleerde ISBN-bronnen opgeslagen. Kies een ander boek of voer eerst regulier onderzoek uit.',
         stale_job:'Het onderzoek is gewijzigd. Vernieuw het overzicht.',
         stale_plan:'De collectiekeuze of voortgang is gewijzigd. Vernieuw het overzicht en bereken opnieuw.',
         no_books:'Er zijn geen nieuwe geschikte titels voor deze reeks.',
