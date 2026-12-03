@@ -39,6 +39,12 @@ async function main(){
   await approve.fire('click');
   assert.deepEqual(calls.find(c=>c.url.endsWith('/approve')).body,{confirm:true,jobId:'job',revision:'review',claimIds:['claim']});
   assert.equal(all(root).find(n=>n.tag==='a').href,'https://example.org/book');
+  info={...info,jobs:[{...job,state:'paused',canResume:true,resumeRevision:'resume-revision'}]};
+  await ui.refresh();
+  const resume=all(root).find(n=>n.textContent==='Onderzoek hervatten binnen resterende limieten');
+  assert.ok(resume);assert.equal(resume.disabled,false);
+  await resume.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/resume')).body,{confirm:true,jobId:'job',revision:'resume-revision'});
   info={...info,enabled:false};await ui.refresh();assert.equal(go.disabled,true);
   console.log('book AI research UI tests passed');
 }

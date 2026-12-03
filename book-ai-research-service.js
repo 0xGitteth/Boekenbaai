@@ -48,7 +48,7 @@ function store(db,create=false){
 }
 function expire(s,now){
   for(const j of s.jobs)if(j.state==='running'&&(!Number.isSafeInteger(j.leaseUntil)||j.leaseUntil<=now)){
-    j.state='interrupted';j.error='interrupted';delete j.lease;delete j.leaseUntil;j.finishedAt=now;
+    j.state='interrupted';j.error='interrupted';j.finishedAt=Number.isSafeInteger(j.leaseUntil)?j.leaseUntil:now;delete j.lease;delete j.leaseUntil;
   }
 }
 function limitsFor(input){
@@ -59,13 +59,43 @@ function limitsFor(input){
   }
   return out;
 }
+function resumeRevision(job){
+  return digest([job.id,job.revision,job.state,job.used,job.checkpoint,job.finishedAt,job.resumeCount||0]);
+}
+function remainingPageAttempts(job){
+  // Old draft jobs without the pre-request counter cannot safely reclaim
+  // page allowance after a crash. New jobs reserve every attempt first.
+  return Number.isSafeInteger(job.used?.pages)&&job.used.pages>=0&&job.used.pages<=job.limits.maxPages
+    ?job.limits.maxPages-job.used.pages:0;
+}
+function canResume(job){
+  return ['paused','interrupted'].includes(job.state)&&remainingPageAttempts(job)>0
+    &&job.used.ai<job.limits.maxAiRequests
+    &&(Boolean(job.checkpoint?.sourceUrls?.length)
+      ||((job.checkpoint?.intents?.length||0)<job.limits.maxQueries&&job.used.search<job.limits.maxSearchRequests));
+}
+function resumeJob(db,{actorId,jobId,revision,confirm,now}){
+  if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};
+  if(confirm!==true||typeof jobId!=='string'||typeof revision!=='string')return {ok:false,status:'invalid_request'};
+  const s=store(db);if(!s)return {ok:false,status:'stale_job'};
+  expire(s,now);
+  const job=s.jobs.find(j=>j.id===jobId);
+  if(!job||resumeRevision(job)!==revision||!getLiveBook(db,job))return {ok:false,status:'stale_job'};
+  if(s.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
+  if(!canResume(job))return {ok:false,status:'job_limit'};
+  job.state='queued';job.resumeCount=(job.resumeCount||0)+1;
+  delete job.error;delete job.finishedAt;
+  // No allowance is reset or extended.
+  return {ok:true,job:publicJob(job,now)};
+}
 function publicJob(job,now,edition=[]){
   const expired=job.state==='running'&&job.leaseUntil<=now;
   const result=job.result||null;
+  const view=expired?{...job,state:'interrupted',finishedAt:job.leaseUntil}:job;
   return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
     state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
     limits:job.limits,used:job.used,createdAt:job.createdAt,finishedAt:job.finishedAt||null,
-    result,checkpoint:job.checkpoint||null,edition,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
+    result,checkpoint:job.checkpoint||null,edition,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
 }
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
 function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
@@ -80,7 +110,7 @@ function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
   if(s.jobs.length>=MAX_JOBS)s.jobs=s.jobs.slice(-(MAX_JOBS-1));
   const target=targetFor(book);
   const job={id:randomUUID(),actorId,bookId,identity:workKey(book),revision,title:target.title,author:target.author,
-    isbn:target.isbn,state:'queued',limits,used:{ai:0,search:0},createdAt:now,approvedIds:[]};
+    isbn:target.isbn,state:'queued',limits,used:{ai:0,search:0,pages:0},pageAttemptKeys:[],createdAt:now,approvedIds:[]};
   importExistingEditionEvidence(db,s,book,now);
   s.jobs.push(job);
   return {ok:true,job:publicJob(job,now,editionView(s,book))};
@@ -113,23 +143,41 @@ function reserveForJob(db,claim,kind,purpose,now,run){
   if(permit?.ok){job.used[kind]++;job.leaseUntil=now+LEASE_MS;}
   return permit;
 }
+function reservePageAttempt(db,claim,url,revalidating,now){
+  const job=store(db)?.jobs.find(j=>j.id===claim.id);
+  if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!getLiveBook(db,job)
+    ||remainingPageAttempts(job)<=0||!Array.isArray(job.pageAttemptKeys))return false;
+  const ref=sourceReference(url);
+  if(!ref)return false;
+  const key=digest(ref);
+  const repeated=job.pageAttemptKeys.includes(key);
+  // Only an explicit resume may reread an already verified source. A fresh
+  // search cannot retry an already attempted URL in another search direction.
+  if(repeated&&!(job.resumeCount>0&&revalidating===true&&job.checkpoint?.sourceUrls?.includes(ref)))return false;
+  if(!repeated)job.pageAttemptKeys.push(key);
+  job.used.pages++;
+  job.leaseUntil=now+LEASE_MS;
+  return true;
+}
 function recordCheckpoint(db,claim,checkpoint,now){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return false;
   const book=getLiveBook(db,job);
   if(!book||!['search_started','search_finished','analysis_ready'].includes(checkpoint?.phase))return false;
   const target=targetFor(book);
-  const urls=[...new Set((Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
-    .filter(p=>pageMatchesTarget(target,p)).map(p=>sourceReference(p.sourceUrl)).filter(Boolean))];
+  const urls=[...new Set([...(job.checkpoint?.sourceUrls||[]),...(Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
+    .filter(p=>pageMatchesTarget(target,p)).map(p=>sourceReference(p.sourceUrl)).filter(Boolean)])].slice(0,12);
   const intents=(Array.isArray(checkpoint.intents)?checkpoint.intents:[]).filter(x=>typeof x==='string'&&/^[a-z]{1,30}$/.test(x)).slice(0,8);
   const pageAttempts=checkpoint.pageAttempts;
-  if(!Number.isSafeInteger(pageAttempts)||pageAttempts<0||pageAttempts>job.limits.maxPages)return false;
+  if(!Number.isSafeInteger(pageAttempts)||pageAttempts<0||pageAttempts>job.limits.maxPages
+    ||pageAttempts<(job.used.pages||0))return false;
+  job.used.pages=pageAttempts;
   // Never persist raw snippets, research text or prompts. Retain the verified
   // URLs, completed/started intent progress and exact edition observations.
   importExistingEditionEvidence(db,s,book,now);
   mergeEditionObservations(s,book,collectEditionObservations(book,checkpoint.pages),now);
   job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pageAttempts,
-    completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};
+    completedSearches:Number.isSafeInteger(checkpoint.completedSearches)?checkpoint.completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};
   job.leaseUntil=now+LEASE_MS;
   return true;
 }
@@ -201,6 +249,14 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     if(result.ok)schedule();
     return result;
   }
+  async function resume(input,actorId){
+    if(!enabled)return {ok:false,status:'not_configured'};
+    if(stopped||paused())return {ok:false,status:'paused'};
+    const result=await commit(db=>paused()?{ok:false,status:'paused'}:resumeJob(db,{actorId,jobId:input?.jobId,
+      revision:input?.revision,confirm:input?.confirm,now:now()}));
+    if(result.ok)schedule();
+    return result;
+  }
   function schedule(delay=100){
     if(!enabled||!autoSchedule||stopped||running||timer)return;
     timer=setTimer(()=>{timer=null;return runOnce();},delay);timer?.unref?.();
@@ -219,6 +275,8 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
+        resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
+        reservePage:(url,revalidating)=>commit(db=>!stopped&&!paused()&&reservePageAttempt(db,claim.job,url,revalidating,now())),
         onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});
       return await commit(db=>finishJob(db,claim.job,result,now()));
     }catch{
@@ -237,7 +295,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     return commit(db=>paused()?{ok:false,status:'paused'}:approve(db,{actorId,jobId:input?.jobId,
       revision:input?.revision,claimIds:input?.claimIds,confirm:input?.confirm,now:now()}));
   }
-  return {status,start,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
+  return {status,start,resume,approveClaims,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
 }
-module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,recordCheckpoint,finishJob,
+module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,finishJob,resumeJob,
   approve,approvedKnowledge,createResearchService};

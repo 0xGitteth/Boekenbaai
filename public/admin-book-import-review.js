@@ -245,7 +245,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           make('p','hint','Zoekverzoeken: '+(job.used?.search||0)+' / '+job.limits.maxSearchRequests+
             ' · AI-verzoeken: '+(job.used?.ai||0)+' / '+job.limits.maxAiRequests));
         if(job.result)item.append(make('p','hint',(job.result.sourceCount||0)+' bruikbare inhoudelijke bronnen.'));
-        if(job.checkpoint)item.append(make('p','hint','Bronpogingen: '+job.checkpoint.pageAttempts+' / '+job.limits.maxPages+' · Zoekrichtingen gestart: '+job.checkpoint.intents.length));
+        if(job.checkpoint)item.append(make('p','hint','Bronpogingen: '+(job.used?.pages??job.checkpoint.pageAttempts)+' / '+job.limits.maxPages+' · Zoekrichtingen gestart: '+job.checkpoint.intents.length));
         const editionLabels={pageCount:'Paginatal',publisher:'Uitgever',publishedYear:'Uitgavejaar',language:'Taal'};
         const editionStates={source_conflict:'Tegenstrijdige bronnen',catalogue_conflict:'Afwijking van bestaande gegevens',protected:'Handmatig beschermd',known:'Komt overeen',candidate:'Nieuwe gecontroleerde aanvulling'};
         for(const entry of job.edition||[]){
@@ -265,6 +265,21 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             detail.append(line);
           }
           item.append(detail);
+        }
+        if(job.canResume&&job.resumeRevision){
+          const resume=button('Onderzoek hervatten binnen resterende limieten');
+          resume.disabled=!data?.enabled||active();
+          resume.addEventListener('click',async()=>{
+            if(busy||!data?.enabled||active())return;
+            if(!window.confirm('Hervat dit onderzoek binnen de oorspronkelijke maxima? Eerder gebruikte verzoeken blijven meetellen.'))return;
+            busy=true;resume.disabled=true;updateStart();
+            try{
+              await request(base+'/resume',{confirm:true,jobId:job.id,revision:job.resumeRevision});
+              feedback.textContent='Onderzoek hervat binnen de resterende toestemming.';
+            }catch(error){feedback.textContent=error.message||'Hervatten mislukt.';}
+            finally{busy=false;await refresh();}
+          });
+          item.append(resume);
         }
         const checks=[];
         for(const claim of job.result?.claims||[]){

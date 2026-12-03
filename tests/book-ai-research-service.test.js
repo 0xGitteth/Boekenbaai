@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {createResearchService,readResearchConfig,approvedKnowledge,bookRevision,enqueue,claimJob,reserveForJob,recordCheckpoint,finishJob}=require('../book-ai-research-service');
+const {createResearchService,readResearchConfig,approvedKnowledge,bookRevision,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,finishJob}=require('../book-ai-research-service');
 const limits={requestsPerMinute:20,requestsPerDay:40,requestsPerMonth:60,tokensPerMinute:100000,tokensPerDay:200000,tokensPerMonth:500000};
 const ai={id:'groq',enabled:true,freeOnlyVerified:true,quotaAccount:'a',apiKey:'mock-ai',models:['mock'],limits};
 const search={id:'tavily',enabled:true,freeOnlyVerified:true,quotaAccount:'s',apiKey:'mock-search',maxUnitsPerCall:1,limits};
@@ -100,6 +100,40 @@ async function main(){
   const old=claimJob(interrupted,now);assert.ok(old);
   const restored=JSON.parse(JSON.stringify(interrupted));
   assert.equal(claimJob(restored,now+11*60*1000),null);assert.equal(restored.aiBookResearch.jobs[0].state,'interrupted');
+  const resumeDb=database();
+  const resumeBody={...body,limits:{maxQueries:3,maxPages:3,maxAiRequests:2,maxSearchRequests:3}};
+  enqueue(resumeDb,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:resumeBody.limits,now});
+  const firstClaim=claimJob(resumeDb,now);
+  assert.equal(reservePageAttempt(resumeDb,firstClaim.job,exact.sourceUrl,false,now),true);
+  assert.equal(reservePageAttempt(resumeDb,firstClaim.job,exact.sourceUrl,false,now),false);
+  assert.equal(reservePageAttempt(resumeDb,firstClaim.job,'https://example.org/failed',false,now),true);
+  assert.equal(reserveForJob(resumeDb,firstClaim.job,'search','',now,()=>({ok:true})).ok,true);
+  recordCheckpoint(resumeDb,firstClaim.job,{...checkpoint,pageAttempts:2,pages:[exact]},now);
+  finishJob(resumeDb,firstClaim.job,{ok:false,status:'analysis_unavailable'},now);
+  const resumed=JSON.parse(JSON.stringify(resumeDb));
+  let resumeSearches=0,resumeAnalyses=0,resumePageReads=0;
+  const resumeService=createResearchService({settings,loadDb:()=>resumed,commit:async fn=>fn(resumed),now:()=>now,
+    autoSchedule:false,fetchImpl:async(url)=>{
+      if(url.includes('tavily')){resumeSearches++;throw Error('must not search after page limit');}
+      resumeAnalyses++;
+      return new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify({claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'paarden'}]})}}]}));
+    },readPages:async(input,target,{attemptBudget})=>{
+      const url=input.pages[0].url;
+      assert.equal(url,exact.sourceUrl);
+      assert.equal(await attemptBudget.reserve(url,attemptBudget.revalidating),true);
+      attemptBudget.remaining--;attemptBudget.visited.add(url);resumePageReads++;
+      return [{...exact,description:'Het boek gaat over paarden.'}];
+    }});
+  const pending=resumeService.status().jobs[0];
+  assert.equal(pending.canResume,true);
+  assert.equal((await resumeService.resume({jobId:pending.id,revision:'bad',confirm:true},actor)).status,'stale_job');
+  assert.equal((await resumeService.resume({jobId:pending.id,revision:pending.resumeRevision,confirm:true},'teacher')).status,'forbidden');
+  assert.equal((await resumeService.resume({jobId:pending.id,revision:pending.resumeRevision,confirm:true},actor)).ok,true);
+  assert.equal((await resumeService.runOnce()).state,'review');
+  assert.equal(resumeSearches,0);assert.equal(resumePageReads,1);assert.equal(resumeAnalyses,1);
+  assert.equal(resumed.aiBookResearch.jobs[0].used.pages,3);
+  assert.equal(resumed.aiBookResearch.jobs[0].used.search,1);
+  assert.equal(resumeService.status().jobs[0].canResume,false);
   const queuedDb=database(),timers=[];let failClaim=false,networkCalls=0;
   const retryService=createResearchService({settings,loadDb:()=>queuedDb,now:()=>now,
     commit:async fn=>{if(failClaim){failClaim=false;throw Error('temporary database lock');}return fn(queuedDb);},

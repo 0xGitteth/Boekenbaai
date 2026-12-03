@@ -524,9 +524,10 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
   const candidates=rankPublisherCandidates((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
   const outputs=[];
   const visited=attemptBudget?.visited||new Set(),robots=attemptBudget?.robots||new Map();
-  function takeAttempt(url){
+  async function takeAttempt(url){
     if(visited.has(url))return false;
     if(attemptBudget&&(!Number.isSafeInteger(attemptBudget.remaining)||attemptBudget.remaining<=0))return false;
+    if(attemptBudget?.reserve&&await attemptBudget.reserve(url,attemptBudget.revalidating===true)!==true)return false;
     visited.add(url);
     if(attemptBudget)attemptBudget.remaining--;
     return true;
@@ -557,14 +558,14 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
     if(!candidateMayMatch(target,candidate))continue;
     let u;try{u=safeCoverUrl(candidate.url);if(u.protocol!=='https:')continue;}catch{continue;}
     u.hash='';
-    if(!takeAttempt(u.href))continue;
+    if(!await takeAttempt(u.href))continue;
     if(!(await allowedPage(u.href)))continue;
     // The AI research job shares one attempted-page budget across queries;
     // count failed candidates and redirect destinations, not just successes.
     const allowRedirect=attemptBudget?async url=>{
       let next;
       try{next=safeCoverUrl(url);if(next.protocol!=='https:')return false;next.hash='';}catch{return false;}
-      return takeAttempt(next.href)&&await allowedPage(next.href);
+      return await takeAttempt(next.href)&&await allowedPage(next.href);
     }:allowedPage;
     const page=await readPage(u.href,{allowRedirect});
     if(!page||page.error)onFailure('source_unavailable',failureDetail(u.href,'page',page));

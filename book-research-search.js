@@ -2,7 +2,7 @@
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {discoverPages,parseResearchPage}=require('./book-brave-fetch');
-const {targetFor,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'beschrijving samenvatting uitgever',
   themes:'thema onderwerpen trefwoorden',analysis:'boekverslag analyse motieven',
@@ -114,12 +114,13 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
-async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],onCheckpoint=async()=>true}={}){
+async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
   if(!searcher||typeof searcher.search!=='function'||!Number.isInteger(maxQueries)||maxQueries<1||maxQueries>8
     ||!Number.isInteger(maxPages)||maxPages<1||maxPages>12)return {ok:false,status:'not_configured'};
-  const pages=[],urls=new Set(),used=new Set(),attempts=[];
+  const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x))),attempts=[];
+  const priorCompleted=resumeFrom?.completedSearches||0;
   const keep=p=>{
     if(!p||typeof p.sourceUrl!=='string'||urls.has(p.sourceUrl)||pages.length>=maxPages)return;
     // The guarded parser is responsible for matching the identity. Initial
@@ -127,13 +128,30 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     urls.add(p.sourceUrl);pages.push(p);
   };
   for(const p of initialPages.slice(0,maxPages))keep(p);
-  const attemptBudget={remaining:maxPages-pages.length,visited:new Set(urls),robots:new Map()};
+  const priorPageAttempts=resumeFrom?.pageAttempts||0;
+  if(!Number.isSafeInteger(priorPageAttempts)||priorPageAttempts<0||priorPageAttempts>maxPages)return {ok:false,status:'invalid_checkpoint'};
+  const attemptBudget={remaining:Math.max(0,maxPages-priorPageAttempts-pages.length),visited:new Set(urls),robots:new Map(),reserve:reservePage};
   async function checkpoint(phase){
-    if(await onCheckpoint({phase,intents:[...used],pages,attempts,pageAttempts:maxPages-attemptBudget.remaining})!==true)
+    if(await onCheckpoint({phase,intents:[...used],pages,attempts,pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
       throw Error('checkpoint_not_saved');
   }
+  // No raw source body is kept in the durable job. On resume, revalidate
+  // previously verified references within the ORIGINAL remaining page budget.
+  // Never repeat a paid search intent merely to recover source text.
+  if(resumeFrom&&attemptBudget.remaining>0){
+    const refs=[...new Set((resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean))].slice(0,12);
+    if(refs.length){
+      attemptBudget.revalidating=true;
+      try{
+        const found=await readPages({pages:refs.map(url=>({url,title:target.title,description:target.author}))},target,
+          {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget});
+        for(const p of found)keep(p);
+      }finally{attemptBudget.revalidating=false;}
+      await checkpoint('analysis_ready');
+    }
+  }
   let stop='query_limit';
-  for(let i=0;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0;i++){
+  for(let i=used.size;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0;i++){
     const intent=await nextIntent(target,pages,used,coordinator);
     if(!intent){stop='intents_exhausted';break;}
     used.add(intent);
