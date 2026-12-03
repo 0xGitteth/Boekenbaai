@@ -161,7 +161,7 @@ function collectionPlan(db,input){
   const maxBooks=input?.maxBooks,limits=limitsFor(input?.limits);
   if(!Number.isSafeInteger(maxBooks)||maxBooks<1||maxBooks>MAX_BATCH||!limits)return {ok:false,status:'invalid_request'};
   const s=store(db),seen=new Set(),books=[];
-  const attempted=new Set((s?.jobs||[]).filter(j=>['review','complete','paused','interrupted','error','queued','running'].includes(j.state))
+  const attempted=new Set((s?.jobs||[]).filter(j=>!j.benchmark&&['review','complete','paused','interrupted','error','queued','running'].includes(j.state))
     .map(j=>j.identity+'\0'+j.revision));
   for(const book of db.books||[]){
     if(!eligible(book)||typeof book.id!=='string')continue;
