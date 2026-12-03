@@ -345,6 +345,26 @@ async function main(){
   assert.equal(resumed.aiBookResearch.jobs[0].used.pages,3);
   assert.equal(resumed.aiBookResearch.jobs[0].used.search,1);
   assert.equal(resumeService.status().jobs[0].canResume,false);
+  const batchDb=database();
+  batchDb.books.push({...structuredClone(book),id:'book2',title:'Ander boek',metadataIsbn:'9789048863228'}, {...structuredClone(book),id:'hidden',title:'Verborgen',catalogHidden:true});
+  const {collectionPlan,enqueueCollection,changeBatch,batchView}=require('../book-ai-research-service');
+  const batchInput={maxBooks:3,limits:body.limits};
+  const plan=collectionPlan(batchDb,batchInput);
+  assert.equal(plan.books.length,2);assert.equal(plan.totals.maxAiRequests,2);assert.equal(batchDb.aiBookResearch,undefined);
+  assert.equal(enqueueCollection(batchDb,{actorId:'teacher',input:{...batchInput,confirm:true,revision:plan.revision},now}).status,'forbidden');
+  assert.equal(enqueueCollection(batchDb,{actorId:actor,input:{...batchInput,confirm:true,revision:'bad'},now}).status,'stale_plan');
+  assert.equal(enqueueCollection(batchDb,{actorId:actor,input:{...batchInput,confirm:true,revision:plan.revision},now}).ok,true);
+  assert.equal(batchDb.aiBookResearch.jobs.length,2);
+  const firstBatch=claimJob(batchDb,now);assert.ok(firstBatch);assert.equal(claimJob(batchDb,now),null);
+  finishJob(batchDb,firstBatch.job,{ok:false,status:'paused'},now+1);
+  const batchRestored=JSON.parse(JSON.stringify(batchDb));
+  assert.equal(batchView(batchRestored.aiBookResearch).state,'paused');assert.equal(claimJob(batchRestored,now+2),null);
+  const batch=batchView(batchRestored.aiBookResearch);
+  assert.equal(changeBatch(batchRestored,{actorId:actor,input:{confirm:true,batchId:batch.id,revision:batch.revision,action:'resume'},now:now+2}).ok,true);
+  const secondBatch=claimJob(batchRestored,now+2);assert.ok(secondBatch);assert.notEqual(firstBatch.job.id,secondBatch.job.id);
+  finishJob(batchRestored,secondBatch.job,{ok:true,claims:[]},now+3);
+  const doneBatch=batchView(batchRestored.aiBookResearch);assert.equal(doneBatch.state,'complete');assert.equal(doneBatch.count,2);assert.equal(doneBatch.counts.paused,1);
+  assert.equal(collectionPlan(batchRestored,batchInput).books.length,0);
   const queuedDb=database(),timers=[];let failClaim=false,networkCalls=0;
   const retryService=createResearchService({settings,loadDb:()=>queuedDb,now:()=>now,
     commit:async fn=>{if(failClaim){failClaim=false;throw Error('temporary database lock');}return fn(queuedDb);},
