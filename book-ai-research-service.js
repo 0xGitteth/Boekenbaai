@@ -51,7 +51,7 @@ function store(db,create=false){
 function expire(s,now){
   for(const j of s.jobs)if(j.state==='running'&&(!Number.isSafeInteger(j.leaseUntil)||j.leaseUntil<=now)){
     j.state='interrupted';j.error='interrupted';j.finishedAt=Number.isSafeInteger(j.leaseUntil)?j.leaseUntil:now;delete j.lease;delete j.leaseUntil;
-    if(s.batch?.id===j.batchId&&s.batch.state==='running'){s.batch.state='paused';s.batch.reason='interrupted';}
+    if(s.batch&&j.batchId&&s.batch.id===j.batchId&&s.batch.state==='running'){s.batch.state='paused';s.batch.reason='interrupted';}
     settleBatch(s,j,now);
   }
 }
