@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade,latestCoverAudits,coverUndoMatches,restoreAutoCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -12,6 +12,8 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
+const BENCHMARK_VERSION=1;
+const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
   openrouter:'BOEKENBAAI_OPENROUTER_API_KEY',gemini:'BOEKENBAAI_GEMINI_API_KEY',zai:'BOEKENBAAI_ZAI_API_KEY',
@@ -34,6 +36,22 @@ function readResearchConfig(env=process.env){
   const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
   return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,
     autoKnowledge:env.BOEKENBAAI_AI_AUTO_KNOWLEDGE==='true',autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',autoCoverUpgrade:env.BOEKENBAAI_AI_AUTO_COVER_UPGRADE==='true',error:null};
+}
+function benchmarkModels(settings){
+  return (settings.ai||[]).filter(validConfig).flatMap(c=>c.models.map(model=>({provider:c.id,model})));
+}
+function benchmarkEvidence(db,book){
+  const pages=cachedResearchSources(db,book),evidence=prepareEvidence(book,pages);
+  if(!evidence.length)return null;
+  return {pages,sourceCount:evidence.length,hash:digest([BENCHMARK_VERSION,targetFor(book),evidence.map(e=>[e.id,e.url,e.provider,e.hash,e.scope,e.sourceKind])])};
+}
+function pinnedBenchmarkProviders(settings,benchmark){
+  const c=(settings.ai||[]).find(x=>x.id===benchmark.provider&&validConfig(x)&&x.models.includes(benchmark.model));
+  if(!c)return [];
+  // A text-only benchmark uses exactly one explicitly selected model. No
+  // fallback, no image processing and no provider configuration changes.
+  const {visionModels,pairVisionModels,visionInputTokenCeiling,...textOnly}=c;
+  return [{...textOnly,models:[benchmark.model]}];
 }
 function activeAdmin(db,id){
   return typeof id==='string'&&Boolean((db.users||[]).find(u=>u.id===id&&u.role==='admin'
@@ -112,7 +130,7 @@ function publicJob(job,now,edition=[],covers=null){
   return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
     batchId:job.batchId||null,state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
     limits:job.limits,used:job.used,createdAt:job.createdAt,finishedAt:job.finishedAt||null,
-    result,isbnAttempts:job.isbnAttempts||[],checkpoint:job.checkpoint||null,edition,covers,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
+    result,benchmark:job.benchmark||null,isbnAttempts:job.isbnAttempts||[],checkpoint:job.checkpoint||null,edition,covers,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
 }
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
 function makeRoom(s,count){
@@ -127,13 +145,15 @@ function makeRoom(s,count){
   const remove=new Set(removable.slice(0,need).map(j=>j.id));
   s.jobs=s.jobs.filter(j=>!remove.has(j.id));return true;
 }
-function appendJob(db,s,{actorId,book,revision,limits,now,batchId=null}){
+function appendJob(db,s,{actorId,book,revision,limits,now,batchId=null,benchmark=null}){
   const target=targetFor(book);
   const job={id:randomUUID(),actorId,bookId:book.id,identity:workKey(book),revision,title:target.title,author:target.author,
     isbn:target.isbn,state:'queued',limits:{...limits},used:{ai:0,search:0,pages:0,covers:0,isbn:0},pageAttemptKeys:[],coverAttemptIds:[],isbnAttempts:[],createdAt:now,approvedIds:[],
-    ...(batchId?{batchId}:{})};
-  importExistingEditionEvidence(db,s,book,now);
-  importCoverCandidates(db,s,book,now);
+    ...(batchId?{batchId}:{}),...(benchmark?{benchmark}:{})};
+  if(!benchmark){
+    importExistingEditionEvidence(db,s,book,now);
+    importCoverCandidates(db,s,book,now);
+  }
   s.jobs.push(job);
   return job;
 }
@@ -218,17 +238,24 @@ function changeBatch(db,{actorId,input,now}){
   }else return {ok:false,status:'invalid_request'};
   return {ok:true,batch:batchView(s)};
 }
-function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
+function enqueue(db,{actorId,bookId,revision,confirm,limits,now,benchmark=null}){
   if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};
   if(confirm!==true||typeof bookId!=='string'||bookId.length>200||typeof revision!=='string'||!limits)
     return {ok:false,status:'invalid_request'};
   const book=(db.books||[]).find(b=>b.id===bookId);
   if(!eligible(book)||bookRevision(book)!==revision)return {ok:false,status:'stale_book'};
+  let benchmarkRun=null;
+  if(benchmark){
+    const evidence=benchmarkEvidence(db,book);
+    if(!evidence)return {ok:false,status:'no_benchmark_evidence'};
+    benchmarkRun={provider:benchmark.provider,model:benchmark.model,version:BENCHMARK_VERSION,evidenceHash:evidence.hash,sourceCount:evidence.sourceCount};
+    limits={...BENCHMARK_LIMITS};
+  }
   const s=store(db,true);expire(s,now);
   if(s.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
   // Never evict unreviewed content or a resumable job.
   if(!makeRoom(s,1))return {ok:false,status:'review_limit'};
-  const job=appendJob(db,s,{actorId,book,revision,limits,now});
+  const job=appendJob(db,s,{actorId,book,revision,limits,now,benchmark:benchmarkRun});
   return {ok:true,job:publicJob(job,now,editionView(s,book),coverView(s,book))};
 }
 function getLiveBook(db,job){
@@ -380,6 +407,13 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   // search payload, prompt, source body, provider key or learner data.
   job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
     sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims};
+  if(job.benchmark){
+    job.result.analysisModel=result.analysisModel||null;
+    job.result.benchmarkMetrics=Array.isArray(result.benchmarkMetrics)?result.benchmarkMetrics.slice(0,1):[];
+    // Benchmarks are comparable results, never an approval or apply path.
+    job.state='complete';if(!result.ok)job.error=result.status||'benchmark_unavailable';
+    return {ok:true,state:job.state};
+  }
   const beforeRevision=job.revision;
   // The opt-in is server-side only. Preserve the reviewed revision after our
   // own safe metadata writes so unrelated content proposals remain usable.
@@ -474,7 +508,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,batch:batchView(s),maxBatch:MAX_BATCH,configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
+    return {enabled,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
       books,coverUndo:coverUndoView(db,s,hasCoverAsset),jobs:(s?.jobs||[]).slice().reverse().map(j=>{
@@ -485,8 +519,13 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   async function start(input,actorId){
     if(!enabled)return {ok:false,status:'not_configured'};
     if(stopped||paused())return {ok:false,status:'paused'};
+    let benchmark=null;
+    if(input?.benchmark!==undefined){
+      benchmark=benchmarkModels(settings).find(x=>x.provider===input.benchmark?.provider&&x.model===input.benchmark?.model);
+      if(!benchmark)return {ok:false,status:'invalid_benchmark_model'};
+    }
     const result=await commit(db=>paused()?{ok:false,status:'paused'}:enqueue(db,{actorId,bookId:input?.bookId,
-      revision:input?.revision,confirm:input?.confirm,limits:limitsFor(input?.limits),now:now()}));
+      revision:input?.revision,confirm:input?.confirm,limits:benchmark?BENCHMARK_LIMITS:limitsFor(input?.limits),benchmark,now:now()}));
     if(result.ok)schedule();
     return result;
   }
@@ -532,7 +571,18 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!claim){if(paused())retryDelay=4000;return {ok:false,status:'no_job'};}
       const gate=kind=>(db,run,purpose)=>stopped||paused()?{ok:false,status:'paused'}
         :reserveForJob(db,claim.job,kind,purpose,now(),run);
-      const coordinator=createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
+      const benchmark=claim.job.benchmark;
+      const coordinator=createCoordinator({providers:benchmark?pinnedBenchmarkProviders(settings,benchmark):settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
+      if(benchmark){
+        const evidence=benchmarkEvidence(loadDb(),claim.book);
+        if(benchmark.version!==BENCHMARK_VERSION||evidence?.hash!==benchmark.evidenceHash)
+          return await commit(db=>finishJob(db,claim.job,{ok:false,status:'benchmark_evidence_changed'},now()));
+        const analysis=await analyzeBook({book:claim.book,pages:evidence.pages,coordinator});
+        const result={ok:analysis.ok===true,status:analysis.ok?'benchmark_complete':'benchmark_unavailable',
+          claims:analysis.ok?analysis.value:[],sourceCount:evidence.sourceCount,analysisProvider:analysis.provider,analysisModel:analysis.model,
+          attempts:analysis.attempts||[],benchmarkMetrics:analysis.metrics||[]};
+        return await commit(db=>finishJob(db,claim.job,result,now()));
+      }
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
       // Look up only missing checks, through the same gate as the existing
       // enrichment worker. Count each ISBN lookup before making it; retries
