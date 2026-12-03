@@ -59,7 +59,11 @@ async function main(){
   const resumeBatch=all(root).find(n=>n.textContent==='Resterende titels hervatten');assert.ok(resumeBatch);
   await resumeBatch.fire('click');
   assert.deepEqual(calls.find(c=>c.url.endsWith('/batch/control')).body,{confirm:true,batchId:'batch',revision:'batch-revision',action:'resume'});
-  info={...info,enabled:false};await ui.refresh();assert.equal(go.disabled,true);
+  info={...info,enabled:false,coverUndo:[{auditId:'audit',title:book.title,author:book.author,isbn:book.isbn,revision:'cover-rev',improved:true,canRestore:true}]};
+  await ui.refresh();assert.equal(go.disabled,true);
+  const restore=all(root).find(n=>n.textContent==='Vorige omslag herstellen');assert.ok(restore);assert.equal(restore.disabled,false);
+  await restore.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/cover/rollback')).body,{confirm:true,auditId:'audit',revision:'cover-rev'});
   console.log('book AI research UI tests passed');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
