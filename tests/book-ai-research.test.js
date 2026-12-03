@@ -1,0 +1,76 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
+const {normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
+const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
+async function main(){
+  const time=Date.UTC(2026,11,3,12), db={};
+  const c=config();
+  assert.equal(validConfig({...c,freeOnlyVerified:false}),false);
+  assert.equal(validConfig({...config('openrouter'),models:['paid/model']}),false);
+  assert.equal(validConfig({...config('openrouter'),models:['openrouter/free']}),false);
+  assert.equal(reserve(db,{...c,enabled:false},{tokens:100,now:time}).ok,false);
+  assert.equal(db.aiResearchQuota,undefined);
+  assert.equal(reserve(db,c,{tokens:100,now:time}).ok,true);
+  assert.equal(reserve(db,{...c,models:['another-model']},{tokens:100,now:time}).ok,true);
+  assert.equal(reserve(db,c,{tokens:100,now:time+10}).status,'quota');
+  const restored=JSON.parse(JSON.stringify(db));
+  assert.equal(reserve(restored,c,{tokens:100,now:time+60000}).ok,true);
+  assert.equal(reserve(restored,{...c,quotaAccount:'changed'},{tokens:100,now:time+60001}).status,'invalid_ledger');
+  assert.equal(reserve(restored,c,{tokens:100,now:time-1}).status,'invalid_ledger');
+  assert.equal(reserve(restored,c,{tokens:100,now:time+60001}).ok,true);
+  assert.equal(reserve(restored,c,{tokens:100,now:time+120000}).status,'quota');
+  assert.equal(reserve(restored,c,{tokens:100,now:time+86400000}).ok,true);
+  assert.equal(reserve(restored,c,{tokens:100,now:time+86400001}).ok,true);
+  assert.equal(reserve(restored,c,{tokens:100,now:time+172800000}).status,'quota');
+  assert.equal(reserve(restored,c,{tokens:100,now:Date.UTC(2027,0,1)}).ok,true);
+
+  const state={}, calls=[];
+  const cf={...config('cloudflare'),accountId:'a'.repeat(32)};
+  const coordinator=createCoordinator({providers:[c,cf],commit:async fn=>fn(state),now:()=>time,
+    fetchImpl:async(url,options)=>{
+      calls.push({url,body:JSON.parse(options.body)});
+      assert.equal(state.aiResearchQuota[url.includes('groq')?'groq':'cloudflare'].day.requests,1);
+      if(url.includes('groq'))return new Response('{}',{status:429});
+      return new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:'{"ok":true}'}}]}),{status:200});
+    }});
+  const result=await coordinator.ask({system:'test',input:'public metadata',validate:x=>x.ok?x:null});
+  assert.equal(result.ok,true);assert.equal(result.provider,'cloudflare');assert.equal(calls.length,2);
+  assert.equal(calls[0].body.max_completion_tokens,1000);assert.equal(calls[1].body.max_tokens,1000);
+  assert.ok(!JSON.stringify(state).includes('mock-only'));
+  const failed=createCoordinator({providers:[c],commit:async()=>{throw Error('disk');},fetchImpl:async()=>{throw Error('unexpected network');}});
+  assert.equal((await failed.ask({system:'x',input:'y',validate:x=>x})).status,'ledger_unavailable');
+  const blocked={}, charges=[];
+  const paid=createCoordinator({providers:[c],commit:async f=>f(blocked),now:()=>time,fetchImpl:async()=>{charges.push(1);return new Response('{}',{status:402});}});
+  assert.equal((await paid.ask({system:'x',input:'y',validate:x=>x})).ok,false);
+  assert.equal(blocked.aiResearchQuota.groq.blocked,true);
+  await paid.ask({system:'x',input:'y',validate:x=>x});assert.equal(charges.length,1);
+
+  const terms=normalizeSourceTerms({Subjects:['Horses','Animals'],onderwerpen:['Paarden','Baking','Urban exploring'],genre:'Thriller',ignored:'Koken'});
+  assert.equal(terms.filter(t=>t.conceptId==='horses').length,1);
+  assert.deepEqual(terms.find(t=>t.conceptId==='horses').sourceFields,['Subjects','onderwerpen']);
+  assert.ok(terms.some(t=>t.label==='Urban exploring'&&t.conceptId===null));
+  assert.equal(matchesConcept('horses','animals'),true);
+  assert.equal(matchesConcept('animals','horses'),false);
+  assert.equal(matchesConcept('baking','cooking'),false);
+  const book={title:'Testboek',author:'Testauteur',isbn:'9789048846757',barcode:'secret',loans:['private'],personalNotes:'private'};
+  const page={title:book.title,author:book.author,isbn:book.isbn,confidence:'isbn',sourceUrl:'https://example.org/book?tracking=x',description:'Dit boek gaat over paarden en vriendschap.',tags:['Horses']};
+  assert.deepEqual(Object.keys(targetFor(book)),['title','author','isbn']);
+  assert.equal(targetFor({...book,personalLoanOnly:true}),null);
+  const evidence=prepareEvidence(book,[page,{...page,isbn:'9789048863228'},{...page,author:'wrong',sourceUrl:'https://other.example/book'}]);
+  assert.equal(evidence.length,1);assert.equal(evidence[0].url,'https://example.org/book');
+  const claims={claims:[{type:'theme',label:'Horses',relevance:'central',sourceId:'s1',quote:'paarden'}]};
+  const p=proposals(book,evidence,claims);
+  assert.equal(p[0].type,'subject');assert.equal(p[0].status,'proposed');assert.equal(p[0].conceptId,'horses');
+  assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],quote:'niet aanwezig'}]}),null);
+  assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'s99'}]}),null);
+  assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],type:'bad'}]}),null);
+  const analysis=await analyzeBook({book,pages:[page],coordinator:{ask:async task=>{
+    assert.ok(!task.input.includes('secret'));assert.ok(!task.input.includes('private'));
+    return {ok:true,value:task.validate(claims)};
+  }}});
+  assert.equal(analysis.value[0].status,'proposed');
+  assert.equal((await analyzeBook({book:{...book,themesCleared:true},pages:[page]})).status,'protected_themes');
+  console.log('book AI coordinator and knowledge tests passed');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

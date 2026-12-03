@@ -1,0 +1,154 @@
+'use strict';
+const {randomUUID}=require('node:crypto');
+
+// A reservation is charged before the request, never refunded on timeout,
+// error or restart. Limits apply to the entire provider account, including
+// all configured models. This is intentionally conservative. The caller must
+// also verify the account's free-only configuration before activation.
+const PROVIDERS=Object.freeze({
+  groq:{url:'https://api.groq.com/openai/v1/chat/completions',output:'max_completion_tokens'},
+  cloudflare:{output:'max_tokens'},
+  openrouter:{url:'https://openrouter.ai/api/v1/chat/completions',output:'max_tokens'},
+  zai:{url:'https://api.z.ai/api/paas/v4/chat/completions',output:'max_tokens'}
+});
+const int=n=>Number.isSafeInteger(n)&&n>0;
+const cap=(n,max)=>int(n)&&n<=max;
+const keyValid=k=>typeof k==='string'&&/^[a-z0-9][a-z0-9_.-]{0,100}$/i.test(k);
+const periods=ms=>{const iso=new Date(ms).toISOString();return {day:iso.slice(0,10),month:iso.slice(0,7)};};
+function endpoint(config){
+  if(!Object.hasOwn(PROVIDERS,config?.id))return null;
+  if(config.id==='cloudflare'){
+    if(typeof config.accountId!=='string'||!/^[a-f0-9]{32}$/i.test(config.accountId))return null;
+    return 'https://api.cloudflare.com/client/v4/accounts/'+config.accountId+'/ai/v1/chat/completions';
+  }
+  return PROVIDERS[config.id].url;
+}
+function validConfig(c){
+  // Verified means the operator has checked the actual account, not a model's
+  // advertised price. Configuration is server-only and disabled by default.
+  return Boolean(endpoint(c)&&c.enabled===true&&c.freeOnlyVerified===true
+    &&typeof c.apiKey==='string'&&c.apiKey.trim()&&c.apiKey.length<=4096
+    &&keyValid(c.quotaAccount)&&Array.isArray(c.models)&&c.models.length>0&&c.models.length<=20
+    &&c.models.every(m=>typeof m==='string'&&/^[a-z0-9@][a-z0-9@._:/-]{0,150}$/i.test(m))
+    &&new Set(c.models).size===c.models.length
+    &&(c.id!=='openrouter'||c.models.every(m=>m.endsWith(':free')&&m!=='openrouter/free'))
+    &&['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth']
+      .every(k=>cap(c.limits?.[k],1000000000)));
+}
+function reserve(db,c,{tokens,now=Date.now()}){
+  if(!validConfig(c)||!cap(tokens,200000)||!Number.isSafeInteger(now)||now<0||now>8640000000000000)
+    return {ok:false,status:'not_configured'};
+  const {day,month}=periods(now), limits=c.limits;
+  const root=db.aiResearchQuota;
+  if(root!==undefined&&(!root||typeof root!=='object'||Array.isArray(root)))
+    return {ok:false,status:'invalid_ledger'};
+  // One stable key per provider: changing models or credentials must not
+  // silently reset usage. Account changes require a separate migration.
+  const prev=root&&Object.hasOwn(root,c.id)?root[c.id]:null;
+  if(prev&&(!Number.isSafeInteger(prev.lastAt)||now<prev.lastAt
+    ||prev.account!==c.quotaAccount||!Array.isArray(prev.minute)
+    ||!prev.day||!prev.month||!['day','month'].every(k=>Number.isSafeInteger(prev[k].requests)
+      &&prev[k].requests>=0&&Number.isSafeInteger(prev[k].tokens)&&prev[k].tokens>=0
+      &&typeof prev[k].key==='string')
+    ||prev.minute.some(x=>!Number.isSafeInteger(x.at)||x.at>prev.lastAt||!cap(x.tokens,200000))))
+    return {ok:false,status:'invalid_ledger'};
+  if(prev?.blocked===true)return {ok:false,status:'blocked'};
+  const minute=(prev?.minute||[]).filter(x=>x.at>now-60000);
+  const daily=prev?.day?.key===day?{...prev.day}:{key:day,requests:0,tokens:0};
+  const monthly=prev?.month?.key===month?{...prev.month}:{key:month,requests:0,tokens:0};
+  if(minute.length+1>limits.requestsPerMinute||minute.reduce((n,x)=>n+x.tokens,0)+tokens>limits.tokensPerMinute
+    ||daily.requests+1>limits.requestsPerDay||daily.tokens+tokens>limits.tokensPerDay
+    ||monthly.requests+1>limits.requestsPerMonth||monthly.tokens+tokens>limits.tokensPerMonth)
+    return {ok:false,status:'quota'};
+  const id=randomUUID();
+  minute.push({at:now,tokens});
+  for(const window of [daily,monthly]){window.requests++;window.tokens+=tokens;}
+  (db.aiResearchQuota||={})[c.id]={account:c.quotaAccount,lastAt:now,minute,day:daily,month:monthly,blocked:false};
+  return {ok:true,id,tokens};
+}
+function block(db,c){
+  const entry=db.aiResearchQuota?.[c.id];
+  if(entry&&entry.account===c.quotaAccount)entry.blocked=true;
+}
+function publicStatus(db,c){
+  const x=db.aiResearchQuota?.[c.id];
+  return {provider:c.id,enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
+}
+async function boundedJson(response,max=1000000){
+  if(!response.body||typeof response.body.getReader!=='function')throw Error('invalid_response');
+  const reader=response.body.getReader(), chunks=[];
+  let length=0;
+  try{
+    while(true){
+      const {done,value}=await reader.read();if(done)break;
+      length+=value.byteLength;if(length>max)throw Error('response_too_large');
+      chunks.push(Buffer.from(value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  }finally{try{await reader.cancel();}catch{}}
+}
+function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=20000}={}){
+  if(typeof commit!=='function')throw Error('durable_commit_required');
+  if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
+  // commit must atomically lock/read/write the database and return only
+  // after persistence; use the existing database-write coordinator.
+  async function ask({system,input,maxOutputTokens=1000,validate}={}){
+    if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
+      ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
+    // Conservative byte-based input reservation plus protocol overhead.
+    // Unknown tokenization/usage is never refunded; a larger reported use
+    // disables the account. Provider-side limits remain essential.
+    const tokens=Buffer.byteLength(system,'utf8')+Buffer.byteLength(input,'utf8')+1024+maxOutputTokens;
+    if(tokens>50000)return {ok:false,status:'input_too_large'};
+    const attempts=[];
+    for(const c of providers){
+      if(!validConfig(c))continue;
+      for(const model of c.models){
+        let permit;
+        try{permit=await commit(db=>reserve(db,c,{tokens,now:now()}));}
+        catch{return {ok:false,status:'ledger_unavailable',attempts};}
+        if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
+        const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
+        let outcome='invalid_response',mustBlock=false;
+        try{
+          const body={model,messages:[{role:'system',content:system},{role:'user',content:input}],
+            [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
+          const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
+            body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
+          if(res.status===402){outcome='billing_blocked';mustBlock=true;}
+          else if(res.status===429)outcome='rate_limited';
+          else if(res.status===401||res.status===403){outcome='unauthorized';mustBlock=true;}
+          else if(!res.ok)outcome='provider_error';
+          else{
+            const payload=await boundedJson(res);
+            const used=payload?.usage?.total_tokens;
+            if(!Number.isSafeInteger(used)||used<0||used>permit.tokens){outcome='usage_unverified';mustBlock=true;}
+            else{
+              const content=payload?.choices?.[0]?.message?.content;
+              if(typeof content==='string'&&content.length<=100000){
+                try{
+                  const value=validate(JSON.parse(content));
+                  if(value!==null&&value!==undefined&&value!==false)
+                    return {ok:true,value,provider:c.id,model,attempts};
+                }catch{}
+              }
+            }
+          }
+        }catch{outcome=controller.signal.aborted?'timeout':'provider_error';}
+        finally{clearTimeout(timer);}
+        attempts.push({provider:c.id,status:outcome});
+        if(mustBlock){
+          try{await commit(db=>block(db,c));}
+          catch{return {ok:false,status:'ledger_unavailable',attempts};}
+          break;
+        }
+        // A provider-wide quota or network issue should not be retried on
+        // every model; only a malformed answer may benefit from another model.
+        if(outcome!=='invalid_response')break;
+      }
+    }
+    return {ok:false,status:'no_provider',attempts};
+  }
+  return {ask};
+}
+module.exports={validConfig,reserve,block,publicStatus,createCoordinator};
