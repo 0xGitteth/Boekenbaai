@@ -133,16 +133,20 @@ function publicJob(job,now,edition=[],covers=null){
     result,benchmark:job.benchmark||null,isbnAttempts:job.isbnAttempts||[],checkpoint:job.checkpoint||null,edition,covers,canResume:canResume(view),resumeRevision:canResume(view)?resumeRevision(view):null,reviewRevision:result?reviewRevision(job):null,approvedIds:job.approvedIds||[]};
 }
 function reviewRevision(job){return digest([job.id,job.revision,job.result,job.approvedIds||[]]);}
-function makeRoom(s,count){
+function makeRoom(s,count,benchmarkOnly=false){
   if(s.jobs.length+count<=MAX_JOBS)return true;
   const protectedIds=new Set(s.batch?.jobIds||[]);
   const removable=s.jobs.filter(j=>!protectedIds.has(j.id)&&(
     ['complete','error','stale','cancelled'].includes(j.state)||
+    (j.benchmark&&j.state==='interrupted')||
     j.state==='review'&&(j.result?.claims||[]).every(c=>(j.approvedIds||[]).includes(c.id))
   ));
+  // Benchmarks may never evict regular research or its collection history.
+  // Normal research preferentially replaces disposable benchmark results.
+  const candidates=[...removable.filter(j=>j.benchmark),...(!benchmarkOnly?removable.filter(j=>!j.benchmark):[])];
   const need=s.jobs.length+count-MAX_JOBS;
-  if(removable.length<need)return false;
-  const remove=new Set(removable.slice(0,need).map(j=>j.id));
+  if(candidates.length<need)return false;
+  const remove=new Set(candidates.slice(0,need).map(j=>j.id));
   s.jobs=s.jobs.filter(j=>!remove.has(j.id));return true;
 }
 function appendJob(db,s,{actorId,book,revision,limits,now,batchId=null,benchmark=null}){
@@ -254,7 +258,7 @@ function enqueue(db,{actorId,bookId,revision,confirm,limits,now,benchmark=null})
   const s=store(db,true);expire(s,now);
   if(s.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
   // Never evict unreviewed content or a resumable job.
-  if(!makeRoom(s,1))return {ok:false,status:'review_limit'};
+  if(!makeRoom(s,1,Boolean(benchmarkRun)))return {ok:false,status:'review_limit'};
   const job=appendJob(db,s,{actorId,book,revision,limits,now,benchmark:benchmarkRun});
   return {ok:true,job:publicJob(job,now,editionView(s,book),coverView(s,book))};
 }
@@ -486,6 +490,7 @@ function undoCover(db,{actorId,input,now,hasCoverAsset}){
   if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};
   if(input?.confirm!==true||typeof input.auditId!=='string'||typeof input.revision!=='string')return {ok:false,status:'invalid_request'};
   const s=store(db);
+  if(s)expire(s,now);
   if(s?.jobs.some(j=>['queued','running'].includes(j.state)))return {ok:false,status:'busy'};
   const entry=latestCoverAudits(s).find(x=>x.id===input.auditId);
   const book=entry&&(db.books||[]).find(b=>b.id===entry.bookId);
