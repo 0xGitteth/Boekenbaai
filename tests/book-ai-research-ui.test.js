@@ -1,0 +1,45 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
+const code=fs.readFileSync(path.join(__dirname,'../public/admin-book-import-review.js'),'utf8');
+const start=code.indexOf('  function mountAIResearchTrial(parent)'),end=code.indexOf('  function init() {',start);
+assert.ok(start>=0&&end>start);
+class Node{
+  constructor(tag,cls='',text=''){this.tag=tag;this.className=cls;this.textContent=String(text);this.children=[];this.handlers={};this.value='';this.checked=false;this.disabled=false;this.open=false;this.isConnected=true;}
+  append(...nodes){this.children.push(...nodes);}
+  replaceChildren(...nodes){this.children=nodes;if(this.tag==='select')this.value='';}
+  setAttribute(k,v){this[k]=v;}
+  addEventListener(k,f){(this.handlers[k]||=[]).push(f);}
+  async fire(k){for(const f of this.handlers[k]||[])await f();}
+}
+const all=(n)=>[n,...n.children.flatMap(all)];
+async function main(){
+  const calls=[],root=new Node('root');
+  const book={id:'book',title:'Testboek',author:'Auteur',isbn:'9789048846757',revision:'rev'};
+  const job={id:'job',title:book.title,author:book.author,state:'review',limits:{maxSearchRequests:4,maxAiRequests:4},used:{search:2,ai:1},
+    reviewRevision:'review',approvedIds:[],result:{sourceCount:1,claims:[{id:'claim',type:'subject',label:'Paarden',scope:'work',sourceUrl:'https://example.org/book'}]}};
+  let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],books:[book],jobs:[job]};
+  const request=async(url,body)=>{calls.push({url,body});return body?{ok:true}:info;};
+  const make=(tag,cls='',text='')=>new Node(tag,cls,text);
+  const button=(label,cls)=>{const n=make('button',cls,label);n.type='button';return n;};
+  const factory=new Function('make','button','request','document','window','setTimeout','clearTimeout',code.slice(start,end)+'\nreturn mountAIResearchTrial;');
+  const mount=factory(make,button,request,{createTextNode:t=>new Node('#text','',t)},{confirm:()=>true},()=>0,()=>{});
+  const ui=mount(root);
+  assert.equal(calls.length,0);
+  await ui.refresh();
+  assert.equal(calls[0].url,'/api/admin/book-enrichment/ai');
+  const select=all(root).find(n=>n.tag==='select');select.value=book.id;await select.fire('change');
+  const go=all(root).find(n=>n.textContent==='AI-proef starten');assert.equal(go.disabled,false);
+  await go.fire('click');
+  const posted=calls.find(c=>c.url.endsWith('/start'));
+  assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:3,maxSearchRequests:4,maxAiRequests:4,maxPages:6}});
+  const check=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
+  const approve=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
+  assert.equal(approve.disabled,true);check.checked=true;await check.fire('change');assert.equal(approve.disabled,false);
+  await approve.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/approve')).body,{confirm:true,jobId:'job',revision:'review',claimIds:['claim']});
+  assert.equal(all(root).find(n=>n.tag==='a').href,'https://example.org/book');
+  info={...info,enabled:false};await ui.refresh();assert.equal(go.disabled,true);
+  console.log('book AI research UI tests passed');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

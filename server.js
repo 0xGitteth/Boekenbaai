@@ -5644,7 +5644,16 @@ async function handleApi(req, res, requestUrl) {
       const body=await parseBody(req,10000);
       const result=requestUrl.pathname.endsWith('/start')?await aiResearchService.start(body,user.id)
         :await aiResearchService.approveClaims(body,user.id);
-      return sendJson(res,result.ok?200:result.status==='forbidden'?403:409,result);
+      const response=result.ok?result:{...result,error:result.status,message:({
+        not_configured:'Gratis AI- en zoekdiensten zijn nog niet ingesteld.',
+        stale_book:'Het boek is gewijzigd. Vernieuw het overzicht.',
+        stale_review:'De gegevens zijn gewijzigd. Vernieuw de voorstellen.',
+        busy:'Er loopt al een AI-onderzoek.',
+        paused:'De werkzaamheden zijn tijdelijk gepauzeerd.',
+        forbidden:'Alleen voor actieve beheerders.',
+        invalid_request:'Controleer de gekozen boekgegevens en limieten.'
+      })[result.status]||'De onderzoeksactie is niet mogelijk.'};
+      return sendJson(res,result.ok?200:result.status==='forbidden'?403:409,response);
     }
     const reportRoot='/api/admin/book-enrichment/report';
     if(requestUrl.pathname===reportRoot&&req.method==='GET'){
