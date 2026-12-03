@@ -2,7 +2,7 @@
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {discoverPages,parseResearchPage,candidateMayMatch}=require('./book-brave-fetch');
-const {targetFor,sourceReference,prepareEvidence,analyzeBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'beschrijving samenvatting uitgever',
   themes:'thema onderwerpen trefwoorden',analysis:'boekverslag analyse motieven',
@@ -121,7 +121,7 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
-async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false}={}){
+async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false,maxInputBytes}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
   if(!searcher||typeof searcher.search!=='function'||!Number.isInteger(maxQueries)||maxQueries<1||maxQueries>8
@@ -197,9 +197,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   // Source-page text stays in memory; return proposals with source refs only.
   await checkpoint('analysis_ready');
   if(halted())return {ok:false,status:'paused',attempts,coverage:fields(allSources())};
-  const evidence=prepareEvidence(book,allSources());
+  const evidence=prepareAnalysisEvidence(book,allSources(),maxInputBytes);
   if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,coverage:fields(allSources())};
-  const analysis=await analyzeBook({book,pages:allSources(),coordinator});
+  const analysis=await analyzeBook({book,pages:allSources(),coordinator,maxInputBytes});
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',attempts,coverage:fields(allSources())};
   return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,coverage:fields(allSources()),claims:analysis.value,
     analysisProvider:analysis.provider||null,sourceCount:evidence.length};
