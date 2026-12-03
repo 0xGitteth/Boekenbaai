@@ -18,7 +18,7 @@ async function main(){
   const book={id:'book',title:'Testboek',author:'Auteur',isbn:'9789048846757',revision:'rev'};
   const job={id:'job',title:book.title,author:book.author,state:'review',limits:{maxSearchRequests:4,maxAiRequests:4},used:{search:2,ai:1},
     reviewRevision:'review',approvedIds:[],result:{sourceCount:1,claims:[{id:'claim',type:'subject',label:'Paarden',scope:'work',sourceUrl:'https://example.org/book'}]}};
-  let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],books:[book],jobs:[job]};
+  let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],benchmarkModels:[{provider:'groq',model:'test'}],books:[book],jobs:[job]};
   const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
   const make=(tag,cls='',text='')=>new Node(tag,cls,text);
   const button=(label,cls)=>{const n=make('button',cls,label);n.type='button';return n;};
@@ -33,6 +33,11 @@ async function main(){
   await go.fire('click');
   const posted=calls.find(c=>c.url.endsWith('/start'));
   assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:3,maxSearchRequests:4,maxAiRequests:4,maxPages:6,maxCoverCandidates:3,maxIsbnLookups:4}});
+  const modelSelect=all(root).find(n=>n['aria-label']==='AI-model voor benchmark');
+  modelSelect.value=JSON.stringify(['groq','test']);await modelSelect.fire('change');
+  const benchStart=all(root).find(n=>n.textContent==='Modelbenchmark starten');assert.equal(benchStart.disabled,false);
+  await benchStart.fire('click');
+  assert.deepEqual(calls.find(c=>c.body?.benchmark).body,{confirm:true,bookId:'book',revision:'rev',benchmark:{provider:'groq',model:'test'}});
   const check=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
   const approve=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
   assert.equal(approve.disabled,true);check.checked=true;await check.fire('change');assert.equal(approve.disabled,false);
