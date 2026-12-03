@@ -123,6 +123,8 @@ async function main() {
     assert.equal(bufferUrl,'/api/covers/'+crypto.createHash('sha256').update(PNG).digest('hex')+'.png');
     assert.equal(buffered.hasAsset(bufferUrl),true);
     assert.equal(bufferDownloads,0);
+    assert.deepEqual(buffered.readBuffer(bufferUrl),PNG);
+    assert.equal(buffered.readBuffer('/api/covers/../x'),null);
     await assert.rejects(buffered.saveBuffer(TINY),/invalid_cover_dimensions/);
     assert.equal(usableDimensions(TINY),null);
     assert.equal(usableDimensions(TINY_GIF),null);

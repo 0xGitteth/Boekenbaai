@@ -35,6 +35,8 @@ function validConfig(c){
     &&new Set(c.models).size===c.models.length
     &&(c.visionModels===undefined||(Array.isArray(c.visionModels)&&c.visionModels.every(m=>c.models.includes(m))
       &&new Set(c.visionModels).size===c.visionModels.length&&cap(c.visionInputTokenCeiling,150000)))
+    &&(c.pairVisionModels===undefined||(Array.isArray(c.pairVisionModels)&&c.pairVisionModels.every(m=>c.visionModels?.includes(m))
+      &&new Set(c.pairVisionModels).size===c.pairVisionModels.length))
     &&(c.id!=='cloudflare'||c.models.every(m=>m.startsWith('@cf/')))
     &&(c.id!=='openrouter'||c.models.every(m=>m.endsWith(':free')&&m!=='openrouter/free'))
     &&['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth']
@@ -112,7 +114,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
   // commit must atomically lock/read/write the database and return only
   // after persistence; use the existing database-write coordinator.
-  async function ask({system,input,maxOutputTokens=1000,validate,purpose='analysis',image=null}={}){
+  async function ask({system,input,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null}={}){
     if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
       ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
     // Conservative byte-based input reservation plus protocol overhead.
@@ -121,20 +123,27 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
     const tokens=Buffer.byteLength(system,'utf8')+Buffer.byteLength(input,'utf8')+1024+maxOutputTokens;
     if(tokens>50000)return {ok:false,status:'input_too_large'};
     let imageData=null;
-    if(image!==null){
-      if(purpose!=='cover_vision'||!Buffer.isBuffer(image)||image.length>2*1024*1024)return {ok:false,status:'invalid_image'};
-      const d=usableDimensions(image);
-      if(!d||!['jpg','png','webp'].includes(d.format))return {ok:false,status:'invalid_image'};
-      imageData='data:image/'+(d.format==='jpg'?'jpeg':d.format)+';base64,'+image.toString('base64');
+    if(image!==null||images!==null){
+      const list=images===null?[image]:images;
+      if(!Array.isArray(list)||!(purpose==='cover_vision'&&list.length===1&&images===null||
+        purpose==='cover_compare'&&image===null&&list.length===2))return {ok:false,status:'invalid_image'};
+      imageData=[];
+      for(const bytes of list){
+        if(!Buffer.isBuffer(bytes)||bytes.length>2*1024*1024)return {ok:false,status:'invalid_image'};
+        const d=usableDimensions(bytes);
+        if(!d||!['jpg','png','webp'].includes(d.format))return {ok:false,status:'invalid_image'};
+        imageData.push({type:'image_url',image_url:{url:'data:image/'+(d.format==='jpg'?'jpeg':d.format)+';base64,'+bytes.toString('base64')}});
+      }
     }
     const attempts=[];
     for(const c of providers){
       if(!validConfig(c))continue;
       for(const model of c.models){
         if(imageData&&!c.visionModels?.includes(model))continue;
+        if(imageData?.length===2&&!c.pairVisionModels?.includes(model))continue;
         // Account-specific upper bound for image token accounting must be
         // verified before enabling vision. The shared provider ledger is used.
-        const requestTokens=tokens+(imageData?c.visionInputTokenCeiling:0);
+        const requestTokens=tokens+(imageData?imageData.length*c.visionInputTokenCeiling:0);
         if(requestTokens>200000)continue;
         let permit;
         try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,now:now()}),purpose));}
@@ -143,7 +152,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
         let outcome='invalid_response',mustBlock=false;
         try{
-          const body={model,messages:[{role:'system',content:system},{role:'user',content:imageData?[{type:'text',text:input},{type:'image_url',image_url:{url:imageData}}]:input}],
+          const body={model,messages:[{role:'system',content:system},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
