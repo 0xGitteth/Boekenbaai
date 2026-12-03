@@ -5,6 +5,7 @@
 const crypto=require('node:crypto');
 const {isHidden}=require('./book-catalog-integrity');
 const {descriptionCorpus}=require('./book-enrichment-content');
+const {approvedAdvisorTraits}=require('./book-research-knowledge');
 const normalize=x=>String(x||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'')
   .toLocaleLowerCase('nl-NL').replace(/[^a-z0-9]+/g,' ').trim();
 const Q=(id,dimension,prompt,options)=>({id,dimension,prompt,options:options.map(([id,label,traits])=>({
@@ -252,7 +253,7 @@ function traitsForBook(book){
   const signature=JSON.stringify([
     book.title||'',descriptionCorpus(book),safe(book.themes),
     safe(book.manualThemes),safe(book.importedThemes),safe(book.tags),
-    safe(book.enrichmentTags),
+    safe(book.enrichmentTags),safe(book.approvedResearchTraits),
   ]);
   const key=crypto.createHash('sha256').update(signature).digest('hex');
   const cached=TRAIT_CACHE.get(key);
@@ -279,6 +280,11 @@ function traitsForBook(book){
     }
     if(confidence)matched.set(trait,confidence);
   }
+  for(const item of safe(book.approvedResearchTraits)){
+    if(!Array.isArray(item))continue;
+    const [trait,weight]=item;
+    if(Object.hasOwn(TRAIT_WORDS,trait)&&[1,3].includes(weight))matched.set(trait,Math.max(weight,matched.get(trait)||0));
+  }
   // A specific subject also supplies evidence of its real parent subject.
   // Format groups are not catalogue themes; never invent a parent trait.
   for(const [trait,confidence] of [...matched]){
@@ -300,7 +306,7 @@ const RANK_PROFILE_CACHE=new Map();
 function profilesForWorks(works){
   const list=Array.isArray(works)?works:[];
   const digest=crypto.createHash('sha256').update(JSON.stringify(
-    list.map(work=>[work.key,work.themes,work.tags,work.description])
+    list.map(work=>[work.key,work.themes,work.tags,work.description,work.approvedResearchTraits])
   )).digest('hex');
   const found=RANK_PROFILE_CACHE.get(digest);
   if(found)return found;
@@ -351,10 +357,11 @@ function selection(db,{answers=[],excludeQuestionIds=[],seed='',route='new'}={})
   // Public catalogue profiles are content-addressed: cached only while
   // metadata stays identical. Pupil answers are never cached or shared.
   const books=(Array.isArray(db?.books)?db.books:[])
-    .filter(b=>b&&b.title&&!isHidden(b)).slice(0,15000);
+    .filter(b=>b&&b.title&&!isHidden(b)&&b.personalLoanOnly!==true).slice(0,15000)
+    .map(b=>({...b,approvedResearchTraits:approvedAdvisorTraits(db,b)}));
   const catalogueSignature=crypto.createHash('sha256').update(JSON.stringify(
     books.map(b=>[b.id,b.title,b.author,b.themes,b.manualThemes,
-      b.importedThemes,b.tags,b.enrichmentTags,descriptionCorpus(b)])
+      b.importedThemes,b.tags,b.enrichmentTags,descriptionCorpus(b),b.approvedResearchTraits])
   )).digest('hex');
   let profiles=CATALOGUE_CACHE.get(catalogueSignature);
   if(!profiles){

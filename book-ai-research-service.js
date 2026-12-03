@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -243,11 +243,6 @@ function finishJob(db,claim,result,now,{autoEdition=false,preparedCover=null}={}
   job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
   if(!result.ok)job.error=result.status||'research_error';
   return {ok:true,state:job.state};
-}
-function approvedKnowledge(db,book){
-  if(!eligible(book))return [];
-  const key=digest(workKey(book)),entry=store(db)?.knowledge[key];
-  return entry?.identity===workKey(book)&&Array.isArray(entry.claims)?entry.claims:[];
 }
 function approve(db,{actorId,jobId,revision,claimIds,confirm,now}){
   if(!activeAdmin(db,actorId))return {ok:false,status:'forbidden'};

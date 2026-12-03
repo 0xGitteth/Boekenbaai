@@ -5,6 +5,7 @@
 const crypto = require('node:crypto');
 const dialogue=require('./student-choice-dialogue');
 const {approvedDescriptions}=require('./book-enrichment-content');
+const {approvedAdvisorTraits}=require('./book-research-knowledge');
 const {studentLoanIds,isUnavailable,isHidden}=require('./book-catalog-integrity');
 const norm = v => String(v || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('nl-NL');
 const {workKey}=require('./book-reservations');
@@ -480,11 +481,14 @@ function groupBooks(db) {
     if (!work) {
       work = { key, title: String(book.title).slice(0, 300),
         author: String(book.author || '').slice(0, 300),
-        themes: [], tags: [], description:'', sourceDescriptions: [],
+        themes: [], tags: [], description:'', sourceDescriptions: [], approvedResearchTraits:[],
         pages: null, available: 0, total: 0,
         bookId: book.id, easyReading: false };
       map.set(key, work);
     }
+    const research=new Map(work.approvedResearchTraits);
+    for(const [trait,weight] of approvedAdvisorTraits(db,book))research.set(trait,Math.max(weight,research.get(trait)||0));
+    work.approvedResearchTraits=[...research].sort(([a],[b])=>a.localeCompare(b));
     work.total++;
     if (available(book,loanOwners)) {
       work.available++;

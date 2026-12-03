@@ -117,6 +117,35 @@ function matchesConcept(actualId,wantedId){
   }
   return false;
 }
+// Read-only consumer of the durable approval store. Keep physical edition
+// identity separate from the advisor's title/author grouping.
+function approvedKnowledge(db,book){
+  if(!targetFor(book)||book.themesCleared===true)return [];
+  const identity=workKey(book),key=digest(JSON.stringify(identity));
+  const entry=db?.aiBookResearch?.knowledge?.[key];
+  if(entry?.identity!==identity||!Array.isArray(entry.claims))return [];
+  return entry.claims.slice(0,200).filter(c=>c?.identity===identity&&c.status==='approved'
+    &&(TYPES.has(c.type)||CONTENT_TYPES.has(c.type))&&typeof c.label==='string'&&c.label.trim());
+}
+function approvedAdvisorTraits(db,book){
+  const found=new Map();
+  const manual=Array.isArray(book?.manualThemes)&&book.manualThemes.length
+    ||book?.importProvenance?.fieldSources?.themes?.sourceType==='manual';
+  for(const claim of approvedKnowledge(db,book)){
+    if(!['subject','theme','genre','activity','story_element','reading_trait','motif'].includes(claim.type)
+      ||(manual&&claim.type==='theme')||!['central','important','present'].includes(claim.relevance))continue;
+    const concept=conceptFor(claim.label);
+    // Only the canonical concept assigned at approval may supply evidence.
+    // Unknown free text and generic summaries must not produce implicit tags.
+    if(!concept||concept.id!==claim.conceptId||concept.type!==claim.type)continue;
+    for(const [trait,wanted] of advisorIds){
+      if(!matchesConcept(concept.id,wanted))continue;
+      const weight=claim.relevance==='present'?1:3;
+      found.set(trait,Math.max(weight,found.get(trait)||0));
+    }
+  }
+  return [...found].sort(([a],[b])=>a.localeCompare(b));
+}
 function targetFor(book){
   if(!book||book.personalLoanOnly===true||typeof book.title!=='string'||typeof book.author!=='string'
     ||!book.title.trim()||!book.author.trim())return null;
@@ -205,4 +234,4 @@ async function analyzeBook({book,pages,coordinator}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};
+module.exports={approvedKnowledge,approvedAdvisorTraits,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,proposals,analyzeBook};
