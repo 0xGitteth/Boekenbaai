@@ -346,7 +346,7 @@ async function main(){
   assert.equal(safeUpgradeChoice(upgradeDb,upgradeDb.aiBookResearch,{...upgradeBook,coverUrl:'https://example.org/current.png',localCoverUrl:currentLocal,coverCrop:{x:1}},upgradeDb.aiBookResearch.jobs.at(-1).result.coverComparison),null);
   // Retain the original asset even after the upgraded book no longer
   // references it. A rollback is local, revision-bound and admin-only.
-  const {retainedCoverUrls,protectedCover}=require('../book-ai-cover-selection');
+  const {retainedCoverUrls}=require('../book-ai-cover-selection');
   assert.deepEqual(retainedCoverUrls(upgradeDb),[currentLocal]);
   const undo=upgradeService.status().coverUndo[0];
   assert.equal(undo.canRestore,true);
