@@ -257,6 +257,10 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             for(const source of value.sources||[]){
               const link=sourceLink({sourceUrl:source.url});
               if(link)line.append(link,document.createTextNode(' '));
+              else if(source.provider){
+                const names={boekenbase:'BoekenBase',bureau_isbn:'Bureau ISBN',easycb:'EasyCB',google_books:'Google Books',open_library:'Open Library',isbnbarcode:'ISBNBarcode'};
+                line.append(document.createTextNode((names[source.provider]||source.provider)+' '));
+              }
             }
             detail.append(line);
           }

@@ -4,7 +4,7 @@ const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
 const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
-const {collectEditionObservations,mergeEditionObservations,editionView}=require('./book-ai-edition-evidence');
+const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView}=require('./book-ai-edition-evidence');
 const MAX_JOBS=30,LEASE_MS=10*60*1000;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keys={groq:'BOEKENBAAI_GROQ_API_KEY',cloudflare:'BOEKENBAAI_CLOUDFLARE_API_KEY',
@@ -81,8 +81,9 @@ function enqueue(db,{actorId,bookId,revision,confirm,limits,now}){
   const target=targetFor(book);
   const job={id:randomUUID(),actorId,bookId,identity:workKey(book),revision,title:target.title,author:target.author,
     isbn:target.isbn,state:'queued',limits,used:{ai:0,search:0},createdAt:now,approvedIds:[]};
+  importExistingEditionEvidence(db,s,book,now);
   s.jobs.push(job);
-  return {ok:true,job:publicJob(job,now)};
+  return {ok:true,job:publicJob(job,now,editionView(s,book))};
 }
 function getLiveBook(db,job){
   const book=(db.books||[]).find(b=>b.id===job.bookId);
@@ -125,6 +126,7 @@ function recordCheckpoint(db,claim,checkpoint,now){
   if(!Number.isSafeInteger(pageAttempts)||pageAttempts<0||pageAttempts>job.limits.maxPages)return false;
   // Never persist raw snippets, research text or prompts. Retain the verified
   // URLs, completed/started intent progress and exact edition observations.
+  importExistingEditionEvidence(db,s,book,now);
   mergeEditionObservations(s,book,collectEditionObservations(book,checkpoint.pages),now);
   job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pageAttempts,
     completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};

@@ -2,7 +2,10 @@
 // Exact-edition observations are independent of generative AI. Keep conflict
 // history even when an older research job disappears from the recent-job list.
 const {createHash}=require('node:crypto');
-const {workKey}=require('./book-free-metadata');
+const {workKey,usableFor}=require('./book-free-metadata');
+const {getCheck}=require('./book-enrichment-trial');
+const {SOURCE_ORDER,SOURCE_NAMES}=require('./book-enrichment-sources');
+const {equivalentAuthorName}=require('./book-import-autonomy');
 const {normalizeLanguage}=require('./isbn-lookup-core-impl');
 const {targetFor,sourceReference,pageMatchesTarget}=require('./book-research-knowledge');
 const FIELDS=['pageCount','publisher','publishedYear','language'];
@@ -34,8 +37,8 @@ function collectEditionObservations(book,pages){
   }
   return out;
 }
-function mergeEditionObservations(store,book,observations,now){
-  if(!Array.isArray(observations)||!observations.length)return;
+function mergeEditionObservations(store,book,observations,now,blockedFields=[]){
+  if(!Array.isArray(observations)||(!observations.length&&!blockedFields.length))return;
   const identity=workKey(book),id=digest(identity);
   const editions=store.editions??={};
   if(!editions||typeof editions!=='object'||Array.isArray(editions))throw Error('invalid_edition_store');
@@ -45,7 +48,8 @@ function mergeEditionObservations(store,book,observations,now){
     const {field}=observation;
     if(!FIELDS.includes(field))continue;
     const value=validValue(field,observation.value),url=sourceReference(observation.url);
-    if(value===null||!url)continue;
+    const provider=SOURCE_ORDER.includes(observation.provider)?observation.provider:null;
+    if(value===null||(!url&&!provider))continue;
     const f=entry.fields[field]||{conflict:false,values:[]};
     if(!Array.isArray(f.values))throw Error('invalid_edition_store');
     let existing=f.values.find(x=>key(x.value)===key(value));
@@ -55,12 +59,49 @@ function mergeEditionObservations(store,book,observations,now){
       if(f.values.length>=12){entry.fields[field]=f;continue;}
       existing={value,sources:[]};f.values.push(existing);
     }
-    const source=existing.sources.find(x=>x.url===url);
+    const source=existing.sources.find(x=>x.url===url&&(x.provider||null)===provider);
     if(source)source.lastSeen=now;
-    else if(existing.sources.length<12)existing.sources.push({url,firstSeen:now,lastSeen:now});
+    else if(existing.sources.length<12)existing.sources.push({url,...(provider?{provider}:{}),firstSeen:now,lastSeen:now});
     entry.fields[field]=f;
   }
+  for(const field of blockedFields){
+    if(!FIELDS.includes(field))continue;
+    const f=entry.fields[field]||{conflict:false,values:[]};
+    f.conflict=true;entry.fields[field]=f;
+  }
   editions[id]=entry;
+}
+// Reuse existing verified ISBN records and previous Brave trial evidence.
+// A provider record without a public URL has named provenance, never an
+// invented link. Brave's earlier persistent conflict flags remain blocking.
+function existingEditionEvidence(db,book){
+  const target=targetFor(book),observations=[],blocked=new Set();
+  if(!target?.isbn)return {observations,blockedFields:[]};
+  for(const provider of SOURCE_ORDER){
+    const check=getCheck(db,book,provider),m=check?.metadata;
+    if(check?.status!=='found'||!m?.author||!usableFor(book,m)
+      ||!equivalentAuthorName(m.author,target.author))continue;
+    for(const field of FIELDS){
+      const value=validValue(field,m[field]);
+      if(value!==null)observations.push({field,value,url:sourceReference(m.sourceUrl),provider});
+    }
+  }
+  for(const job of Array.isArray(db.braveEnrichmentJobs)?db.braveEnrichmentJobs:[]){
+    if(job?.source!=='trial')continue;
+    const steps=job.trialResults?.[workKey(book)];
+    if(!steps||typeof steps!=='object')continue;
+    for(const step of Object.values(steps)){
+      for(const field of Array.isArray(step?.blockedFields)?step.blockedFields:[]){
+        if(FIELDS.includes(field))blocked.add(field);
+      }
+      observations.push(...collectEditionObservations(book,step?.pages));
+    }
+  }
+  return {observations,blockedFields:[...blocked]};
+}
+function importExistingEditionEvidence(db,store,book,now){
+  const evidence=existingEditionEvidence(db,book);
+  mergeEditionObservations(store,book,evidence.observations,now,evidence.blockedFields);
 }
 function editionView(store,book){
   if(!book)return [];
@@ -68,7 +109,7 @@ function editionView(store,book){
   if(entry?.identity!==identity)return [];
   return FIELDS.flatMap(field=>{
     const f=entry.fields?.[field];
-    if(!f?.values?.length)return [];
+    if(!f||(!f.conflict&&!f.values?.length))return [];
     const current=validValue(field,book[field]);
     const manual=book.importProvenance?.fieldSources?.[field]?.sourceType==='manual';
     const conflict=f.conflict||f.values.length>1;
@@ -77,4 +118,4 @@ function editionView(store,book){
       values:structuredClone(f.values)}];
   });
 }
-module.exports={FIELDS,collectEditionObservations,mergeEditionObservations,editionView};
+module.exports={FIELDS,collectEditionObservations,mergeEditionObservations,existingEditionEvidence,importExistingEditionEvidence,editionView};

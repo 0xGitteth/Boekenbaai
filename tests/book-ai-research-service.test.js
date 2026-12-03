@@ -73,6 +73,24 @@ async function main(){
   const second=claimJob(editionRestart,now+4);
   assert.equal(recordCheckpoint(editionRestart,second.job,checkpoint,now+5),true);
   assert.equal(editionView(editionRestart.aiBookResearch,editionRestart.books[0]).find(x=>x.field==='pageCount').status,'source_conflict');
+  // Legacy ISBN research and Brave conflict flags must survive into the new
+  // ledger without another network request or inventing a public source URL.
+  const legacyDb=database(),legacyBook=legacyDb.books[0];
+  const {recordCheck}=require('../book-enrichment-trial');
+  const {workKey}=require('../book-free-metadata');
+  recordCheck(legacyDb,legacyBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:300,publisher:'Uitgever'}},{source:'boekenbase',now:new Date(now)});
+  recordCheck(legacyDb,legacyBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:304,sourceUrl:'https://example.org/catalog?record=456'}},{source:'google_books',now:new Date(now)});
+  legacyDb.braveEnrichmentJobs=[{source:'trial',trialResults:{[workKey(legacyBook)]:{manual:{pages:[{...exact,pageCount:302}],blockedFields:['publishedYear']}}}}];
+  assert.equal(enqueue(legacyDb,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now}).ok,true);
+  const legacyView=editionView(legacyDb.aiBookResearch,legacyBook);
+  const legacyPages=legacyView.find(x=>x.field==='pageCount');
+  assert.equal(legacyPages.status,'source_conflict');
+  assert.deepEqual(legacyPages.values.map(x=>x.value),[300,304,302]);
+  assert.equal(legacyPages.values[0].sources[0].provider,'boekenbase');
+  assert.equal(legacyPages.values[0].sources[0].url,null);
+  assert.equal(legacyView.find(x=>x.field==='publishedYear').status,'source_conflict');
+  assert.equal(legacyView.find(x=>x.field==='publishedYear').values.length,0);
+  assert.equal(legacyBook.pageCount,undefined);
   const stale=database();enqueue(stale,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const claim=claimJob(stale,now);assert.ok(claim);
   stale.books[0].title='Ander boek';
