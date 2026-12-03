@@ -11,6 +11,7 @@ const { PassThrough } = require('node:stream');
 const { createCoverAssetStore, safeCoverUrl, imageType, publicIPv4, downloadCover } = require('../lib/cover-assets');
 
 const {dimensions,usableDimensions}=require('../lib/cover-dimensions');
+const {retainedCoverUrls}=require('../book-ai-cover-selection');
 const TINY=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvmkAAAAASUVORK5CYII=','base64');
 const TINY_GIF=Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7','base64');
 const PNG = Buffer.from(
@@ -207,10 +208,10 @@ async function main() {
     assert.ok(cleanupStart>=0&&cleanupEnd>cleanupStart);
     const {readJsonSnapshot}=require('../database-write-coordinator');
     const normalizedBook={...legacyBook,localCoverUrl:'',coverCrop:null,rejectedCoverSource:legacySource};
-    const gc=new Function('coverAssets','readJsonSnapshot','DATA_PATH','loadDb','shuttingDown','console',
+    const gc=new Function('coverAssets','readJsonSnapshot','DATA_PATH','loadDb','shuttingDown','console','retainedCoverUrls',
       serverCode.slice(cleanupStart,cleanupEnd)+'\nreturn runCoverGarbageCollection;')(
       invalidStore,readJsonSnapshot,legacyDbPath,()=>({books:[normalizedBook]}),false,
-      {info(){},warn(message,error){throw Error(message+' '+error);}});
+      {info(){},warn(message,error){throw Error(message+' '+error);}},retainedCoverUrls);
     gc();
     assert.equal(invalidStore.assetStatus(invalidPath),'invalid',
       'GC must retain the invalid file while its rejection is only in memory');
@@ -252,7 +253,6 @@ async function main() {
     assert.equal(store.hasAsset(first), true);
     // An automatic replacement has removed the original book reference;
     // its durable audit record is now the only reference to the old bytes.
-    const {retainedCoverUrls}=require('../book-ai-cover-selection');
     const auditDb={books:[],aiBookResearch:{autoCoverAudit:[{localBefore:first,appliedAt:Date.now()}]}};
     const auditSweep=store.cleanupUnreferenced(()=>retainedCoverUrls(auditDb));
     assert.equal(auditSweep.removed,0);
