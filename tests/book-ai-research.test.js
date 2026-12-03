@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
 const {parseResearchPage,parseBookPage,discoverPages}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
-const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
+const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
@@ -80,6 +80,25 @@ async function main(){
   assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],quote:'niet aanwezig'}]}),null);
   assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'s99'}]}),null);
   assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],type:'bad'}]}),null);
+  // A bounded corpus is shared across long verified sources and uses the
+  // actual JSON encoding, including escaped characters and non-ASCII text.
+  const longPages=[{...page,description:'Paarden '+('é"\\😀 '.repeat(400)),researchText:'Eerste bron '.repeat(300)},
+    {...page,sourceUrl:'https://example.org/other',description:'Vriendschap '+('ë"\\😀 '.repeat(400)),researchText:'Tweede bron '.repeat(300)}];
+  const compact=prepareAnalysisEvidence(book,longPages,3800);
+  assert.equal(compact.length,2);
+  assert.ok(compact[0].text.includes('Paarden')&&compact[1].text.includes('Vriendschap'));
+  assert.ok(compact.every(e=>e.hash===require('node:crypto').createHash('sha256').update(e.text).digest('hex')));
+  const smallDb={},smallCalls=[];
+  const smallCfg={...c,limits:{...c.limits,tokensPerMinute:8000}};
+  const smallCoordinator=createCoordinator({providers:[smallCfg],commit:async fn=>fn(smallDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      const payload=JSON.parse(options.body);smallCalls.push(payload);
+      assert.ok(Buffer.byteLength(payload.messages[1].content,'utf8')<=3800);
+      assert.equal(JSON.parse(payload.messages[1].content).sources.length,2);
+      return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify(claims)}}]}));
+    }});
+  assert.equal((await analyzeBook({book,pages:longPages,coordinator:smallCoordinator,maxInputBytes:3800})).ok,true);
+  assert.equal(smallCalls.length,1);assert.ok(smallDb.aiResearchQuota.groq.day.tokens<=8000);
   const analysis=await analyzeBook({book,pages:[page],coordinator:{ask:async task=>{
     assert.ok(!task.input.includes('secret'));assert.ok(!task.input.includes('private'));
     return {ok:true,value:task.validate(claims)};
