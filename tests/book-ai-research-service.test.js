@@ -166,6 +166,31 @@ async function main(){
   assert.equal(structuredDb.aiBookResearch.jobs[0].result.autoKnowledge.length,1);
   const {applyStructuredKnowledge}=require('../book-ai-research-service');
   assert.deepEqual(applyStructuredKnowledge(structuredDb,structuredDb.aiBookResearch,structuredBook,now+1),[]);
+  // A later guarded enrichment can advance an older valid review, but must
+  // not bless one already invalidated by a manual catalogue edit.
+  const rebaseDb=database(),rebaseBook=rebaseDb.books[0];
+  const {approve:approveRebase}=require('../book-ai-research-service');
+  const rebaseProposal={identity:require('../book-free-metadata').workKey(rebaseBook),type:'subject',label:'Paarden',conceptId:'horses',relevance:'central',status:'proposed',sourceHash:'source',sourceUrl:'https://example.org/book'};
+  function openRebaseReview(){
+    assert.equal(enqueue(rebaseDb,{actorId:actor,bookId:book.id,revision:bookRevision(rebaseBook),confirm:true,limits:body.limits,now}).ok,true);
+    const c=claimJob(rebaseDb,now);
+    finishJob(rebaseDb,c.job,{ok:true,claims:[rebaseProposal]},now);
+    return rebaseDb.aiBookResearch.jobs.at(-1);
+  }
+  const invalidReview=openRebaseReview(),invalidRevision=invalidReview.revision;
+  rebaseBook.description='Handmatige wijziging';
+  const validReview=openRebaseReview();
+  recordCheck(rebaseDb,rebaseBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:300}},{source:'boekenbase',now:new Date(now)});
+  assert.equal(enqueue(rebaseDb,{actorId:actor,bookId:book.id,revision:bookRevision(rebaseBook),confirm:true,limits:body.limits,now}).ok,true);
+  const rebaseClaim=claimJob(rebaseDb,now);
+  finishJob(rebaseDb,rebaseClaim.job,{ok:true,claims:[]},now,{autoEdition:true});
+  assert.equal(rebaseBook.pageCount,300);
+  assert.equal(validReview.revision,bookRevision(rebaseBook));assert.equal(invalidReview.revision,invalidRevision);
+  const rebaseService=createResearchService({settings,loadDb:()=>rebaseDb,commit:async fn=>fn(rebaseDb),now:()=>now,autoSchedule:false});
+  for(const [review,expected] of [[validReview,true],[invalidReview,false]]){
+    const view=rebaseService.status().jobs.find(j=>j.id===review.id);
+    assert.equal(approveRebase(rebaseDb,{actorId:actor,jobId:view.id,revision:view.reviewRevision,claimIds:[view.result.claims[0].id],confirm:true,now}).ok,expected);
+  }
   const autoDb=database(),autoBook=autoDb.books[0];
   const {safeEditionChanges,applySafeEditionChanges,importExistingEditionEvidence}=require('../book-ai-edition-evidence');
   recordCheck(autoDb,autoBook,{status:'found',metadata:{isbn:book.metadataIsbn,title:book.title,author:book.author,pageCount:300,publisher:'Uitgever',publishedYear:2020}},{source:'boekenbase',now:new Date(now)});

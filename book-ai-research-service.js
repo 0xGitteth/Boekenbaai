@@ -345,6 +345,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   // search payload, prompt, source body, provider key or learner data.
   job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
     sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims};
+  const beforeRevision=job.revision;
   // The opt-in is server-side only. Preserve the reviewed revision after our
   // own safe metadata writes so unrelated content proposals remain usable.
   if(autoEdition&&result.ok){
@@ -361,6 +362,16 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     const book=getLiveBook(db,job);
     if(book){const change=preparedCover.comparison?applyCoverUpgrade(db,store(db),book,preparedCover,now):applyMissingCover(db,store(db),book,preparedCover,now);
       if(change){job.result.autoCover=change;job.revision=bookRevision(book);}}
+  }
+  // Rebase only reviews that were valid immediately before our own guarded
+  // metadata/cover writes to this exact physical book. A stale manual edit
+  // cannot be legitimized by a later trial. Old review tokens also expire.
+  if(job.revision!==beforeRevision){
+    const root=store(db);
+    for(const older of root.jobs){
+      if(older.id!==job.id&&older.state==='review'&&older.bookId===job.bookId
+        &&older.identity===job.identity&&older.revision===beforeRevision)older.revision=job.revision;
+    }
   }
   job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
   if(!result.ok)job.error=result.status||'research_error';

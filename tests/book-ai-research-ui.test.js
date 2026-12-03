@@ -36,7 +36,11 @@ async function main(){
   const check=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
   const approve=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
   assert.equal(approve.disabled,true);check.checked=true;await check.fire('change');assert.equal(approve.disabled,false);
-  await approve.fire('click');
+  await ui.refresh();
+  const refreshedCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
+  const refreshedApprove=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
+  assert.equal(refreshedCheck.checked,true);assert.equal(refreshedApprove.disabled,false);
+  await refreshedApprove.fire('click');
   assert.deepEqual(calls.find(c=>c.url.endsWith('/approve')).body,{confirm:true,jobId:'job',revision:'review',claimIds:['claim']});
   assert.equal(all(root).find(n=>n.tag==='a').href,'https://example.org/book');
   info={...info,jobs:[{...job,state:'paused',canResume:true,resumeRevision:'resume-revision'}]};

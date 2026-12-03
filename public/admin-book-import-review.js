@@ -218,6 +218,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     panel.append(make('summary','','AI-onderzoeksproef'),notice,feedback,refreshButton,providers,form,batchPanel,batchProgress,jobSearch,jobs);
     parent.append(panel);
     let data=null,busy=false,poll=null,selectedBook='',batchPlan=null,jobLimit=20;
+    const selectedClaims=new Map();
     const statusNames={queued:'Wacht op onderzoek',running:'Onderzoek bezig',review:'Voorstellen beoordelen',
       paused:'Onderzoek gepauzeerd',complete:'Onderzoek afgerond',interrupted:'Onderbroken',stale:'Boekgegevens gewijzigd',error:'Onderzoek mislukt',cancelled:'Geannuleerd'};
     const typeNames={subject:'Onderwerp',theme:'Thema',genre:'Genre',motif:'Motief',activity:'Activiteit',story_element:'Verhaalelement',
@@ -302,6 +303,16 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     }
     function renderJobs(){
       jobs.replaceChildren();
+      // Prune only against the complete refreshed job list, never a search
+      // or pagination subset. Preserve local selections across polling.
+      const currentJobs=new Map((data?.jobs||[]).map(j=>[j.id,j]));
+      for(const [id,selection] of selectedClaims){
+        const j=currentJobs.get(id);
+        if(j?.state!=='review'){selectedClaims.delete(id);continue;}
+        const valid=new Set((j.result?.claims||[]).filter(c=>!(j.approvedIds||[]).includes(c.id)).map(c=>c.id));
+        for(const claimId of selection)if(!valid.has(claimId))selection.delete(claimId);
+        if(!selection.size)selectedClaims.delete(id);
+      }
       const q=jobSearch.value.trim().toLocaleLowerCase('nl-NL');
       const filtered=(data?.jobs||[]).filter(j=>[j.title,j.author,j.isbn].some(x=>String(x||'').toLocaleLowerCase('nl-NL').includes(q)));
       const pending=filtered.filter(j=>j.state==='review'&&(j.result?.claims||[]).some(c=>!(j.approvedIds||[]).includes(c.id)));
@@ -376,7 +387,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         for(const claim of job.result?.claims||[]){
           const row=make('div','bb-review__brave-items');
           const checked=(job.approvedIds||[]).includes(claim.id);
-          const input=make('input');input.type='checkbox';input.checked=checked;input.disabled=checked||job.state!=='review';
+          const input=make('input');input.type='checkbox';input.checked=checked||(job.state==='review'&&selectedClaims.get(job.id)?.has(claim.id)===true);input.disabled=checked||job.state!=='review';
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
           row.append(label);
           const evidence=make('p','hint',claim.scope==='edition'?'Editiebron: ':'Inhoudelijke bron: ');
@@ -390,14 +401,21 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         }
         if(job.state==='review'&&checks.length){
           const approve=button('Geselecteerde voorstellen opslaan');
-          approve.disabled=true;
-          for(const c of checks)c.input.addEventListener('change',()=>{approve.disabled=busy||!checks.some(x=>x.input.checked);});
+          approve.disabled=!checks.some(x=>x.input.checked);
+          for(const c of checks)c.input.addEventListener('change',()=>{
+            const selection=selectedClaims.get(job.id)||new Set();
+            if(c.input.checked)selection.add(c.id);else selection.delete(c.id);
+            if(selection.size)selectedClaims.set(job.id,selection);else selectedClaims.delete(job.id);
+            approve.disabled=busy||!checks.some(x=>x.input.checked);
+          });
           approve.addEventListener('click',async()=>{
             const claimIds=checks.filter(c=>c.input.checked).map(c=>c.id);
             if(busy||!claimIds.length)return;
             busy=true;approve.disabled=true;updateStart();
             try{
               await request(base+'/approve',{confirm:true,jobId:job.id,revision:job.reviewRevision,claimIds});
+              const selection=selectedClaims.get(job.id);
+              if(selection){for(const id of claimIds)selection.delete(id);if(!selection.size)selectedClaims.delete(job.id);}
               feedback.textContent='Geselecteerde kennis opgeslagen. Bestaande boekgegevens zijn behouden.';
             }catch(error){feedback.textContent=error.message||'Opslaan mislukt.';}
             finally{busy=false;await refresh();}
