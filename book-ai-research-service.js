@@ -79,7 +79,7 @@ function remainingPageAttempts(job){
 function canResume(job){
   return ['paused','interrupted'].includes(job.state)&&remainingPageAttempts(job)>0
     &&job.used.ai<job.limits.maxAiRequests
-    &&(Boolean(job.checkpoint?.sourceUrls?.length)
+    &&(Boolean(job.checkpoint?.sourceUrls?.length||job.checkpoint?.pendingUrls?.length)
       ||((job.checkpoint?.intents?.length||0)<job.limits.maxQueries&&job.used.search<job.limits.maxSearchRequests));
 }
 function resumeJob(db,{actorId,jobId,revision,confirm,now}){
@@ -271,7 +271,7 @@ function recordCheckpoint(db,claim,checkpoint,now){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return false;
   const book=getLiveBook(db,job);
-  if(!book||!['search_started','search_finished','analysis_ready'].includes(checkpoint?.phase))return false;
+  if(!book||!['search_started','sources_pending','search_finished','analysis_ready'].includes(checkpoint?.phase))return false;
   const target=targetFor(book);
   const urls=[...new Set([...(job.checkpoint?.sourceUrls||[]),...(Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
     .filter(p=>pageMatchesTarget(target,p)).map(p=>sourceReference(p.sourceUrl)).filter(Boolean)])].slice(0,12);
@@ -286,7 +286,9 @@ function recordCheckpoint(db,claim,checkpoint,now){
   mergeEditionObservations(s,book,collectEditionObservations(book,checkpoint.pages),now);
   importCoverCandidates(db,s,book,now);
   mergeCoverCandidates(s,book,pageCoverCandidates(book,checkpoint.pages),now);
-  job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pageAttempts,
+  const pendingUrls=[...new Set((Array.isArray(checkpoint.pendingUrls)?checkpoint.pendingUrls:[]).slice(0,8).map(sourceReference).filter(Boolean))]
+    .filter(url=>!urls.includes(url)&&!job.pageAttemptKeys?.includes(digest(url)));
+  job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pendingUrls,pageAttempts,
     completedSearches:Number.isSafeInteger(checkpoint.completedSearches)?checkpoint.completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};
   job.leaseUntil=now+LEASE_MS;
   return true;
@@ -477,7 +479,8 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         cachedSources:cachedResearchSources(loadDb(),claim.book),
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
         resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
-        reservePage:(url,revalidating)=>commit(db=>!stopped&&!paused()&&reservePageAttempt(db,claim.job,url,revalidating,now())),
+        isPaused:()=>stopped||paused(),
+        reservePage:(url,revalidating)=>commit(db=>stopped||paused()?'paused':reservePageAttempt(db,claim.job,url,revalidating,now())),
         onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});
       // Image downloads have a separate explicit cap and share the same job
       // lease. They are direct guarded downloads, not paid vision requests.

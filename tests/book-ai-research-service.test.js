@@ -387,6 +387,38 @@ async function main(){
   assert.equal(resumed.aiBookResearch.jobs[0].used.pages,3);
   assert.equal(resumed.aiBookResearch.jobs[0].used.search,1);
   assert.equal(resumeService.status().jobs[0].canResume,false);
+  // A global pause during the final network search must preserve an
+  // unattempted URL, not mark the book complete or repeat the search.
+  let importPaused=false,pauseSearches=0,pausePages=0,pauseAnalyses=0;
+  let pauseDb=database();
+  const pauseService=createResearchService({settings,loadDb:()=>pauseDb,commit:async fn=>fn(pauseDb),now:()=>now,autoSchedule:false,paused:()=>importPaused,
+    fetchImpl:async(url)=>{
+      if(url.includes('tavily')){
+        pauseSearches++;importPaused=true;
+        return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:exact.sourceUrl,content:book.author+' '+book.metadataIsbn+' transient snippet'}]}));
+      }
+      pauseAnalyses++;
+      return new Response(JSON.stringify({usage:{total_tokens:40},choices:[{message:{content:JSON.stringify({claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'paarden'}]})}}]}));
+    },readPages:async(input,target,{attemptBudget})=>{
+      const url=input.pages[0].url;
+      assert.equal(url,exact.sourceUrl);
+      assert.equal(await attemptBudget.reserve(url,attemptBudget.revalidating),true);
+      pausePages++;attemptBudget.remaining--;attemptBudget.visited.add(url);
+      return [{...exact,description:'Het boek gaat over paarden.'}];
+    }});
+  assert.equal((await pauseService.start({...body,limits:{maxQueries:1,maxPages:3,maxAiRequests:1,maxSearchRequests:1}},actor)).ok,true);
+  assert.equal((await pauseService.runOnce()).state,'paused');
+  assert.equal(pauseSearches,1);assert.equal(pausePages,0);assert.equal(pauseAnalyses,0);
+  assert.equal(pauseDb.aiBookResearch.jobs[0].used.pages,0);
+  assert.deepEqual(pauseDb.aiBookResearch.jobs[0].checkpoint.pendingUrls,[exact.sourceUrl]);
+  assert.ok(!JSON.stringify(pauseDb.aiBookResearch).includes('transient snippet'));
+  pauseDb=JSON.parse(JSON.stringify(pauseDb));importPaused=false;
+  const pausedJob=pauseService.status().jobs[0];assert.equal(pausedJob.canResume,true);
+  assert.equal((await pauseService.resume({jobId:pausedJob.id,revision:pausedJob.resumeRevision,confirm:true},actor)).ok,true);
+  assert.equal((await pauseService.runOnce()).state,'review');
+  assert.equal(pauseSearches,1);assert.equal(pausePages,1);assert.equal(pauseAnalyses,1);
+  assert.equal(pauseDb.aiBookResearch.jobs[0].used.search,1);
+  assert.deepEqual(pauseDb.aiBookResearch.jobs[0].checkpoint.pendingUrls,[]);
   const batchDb=database();
   batchDb.books.push({...structuredClone(book),id:'book2',title:'Ander boek',metadataIsbn:'9789048863228'}, {...structuredClone(book),id:'hidden',title:'Verborgen',catalogHidden:true});
   const {collectionPlan,enqueueCollection,changeBatch,batchView}=require('../book-ai-research-service');

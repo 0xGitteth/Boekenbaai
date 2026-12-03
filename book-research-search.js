@@ -121,7 +121,7 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
-async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null}={}){
+async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
   if(!searcher||typeof searcher.search!=='function'||!Number.isInteger(maxQueries)||maxQueries<1||maxQueries>8
@@ -139,45 +139,64 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   for(const p of initialPages.slice(0,maxPages))keep(p);
   const priorPageAttempts=resumeFrom?.pageAttempts||0;
   if(!Number.isSafeInteger(priorPageAttempts)||priorPageAttempts<0||priorPageAttempts>maxPages)return {ok:false,status:'invalid_checkpoint'};
-  const attemptBudget={remaining:Math.max(0,maxPages-priorPageAttempts-pages.length),visited:new Set(urls),robots:new Map(),reserve:reservePage};
+  let pauseObserved=false;
+  const halted=()=>pauseObserved||isPaused();
+  const pending=new Set((resumeFrom?.pendingUrls||[]).map(sourceReference).filter(Boolean).slice(0,8));
+  const attemptBudget={remaining:Math.max(0,maxPages-priorPageAttempts-pages.length),visited:new Set(urls),robots:new Map(),reserve:async(url,revalidating)=>{
+    if(halted()){pauseObserved=true;return false;}
+    const allowed=reservePage?await reservePage(url,revalidating):true;
+    if(allowed==='paused'){pauseObserved=true;return false;}
+    return allowed===true;
+  }};
   async function checkpoint(phase){
-    if(await onCheckpoint({phase,intents:[...used],pages,attempts,pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
+    if(await onCheckpoint({phase,intents:[...used],pages,attempts,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
       throw Error('checkpoint_not_saved');
   }
   // No raw source body is kept in the durable job. On resume, revalidate
   // previously verified references within the ORIGINAL remaining page budget.
   // Never repeat a paid search intent merely to recover source text.
   if(resumeFrom&&attemptBudget.remaining>0){
-    const refs=[...new Set((resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean))].slice(0,12);
+    const refs=[...new Set([...pending,...(resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean)])].slice(0,12);
     if(refs.length){
       attemptBudget.revalidating=true;
       try{
         const found=await readPages({pages:refs.map(url=>({url,title:target.title,snippets:[target.author]}))},target,
           {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget});
         for(const p of found)keep(p);
+        for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
       }finally{attemptBudget.revalidating=false;}
       await checkpoint('analysis_ready');
     }
   }
   let stop='query_limit';
-  for(let i=used.size;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0;i++){
+  for(let i=used.size;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0&&!halted();i++){
     const intent=await nextIntent(target,allSources(),used,coordinator);
+    if(halted())break;
     if(!intent){stop='intents_exhausted';break;}
     used.add(intent);
     await checkpoint('search_started');
     const result=await searcher.search(target,intent);
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');break;}
     const candidates=result.pages.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
+    // Keep only bounded, unverified candidate references before attempting
+    // pages. This lets a paused final search resume without another search
+    // charge. Snippets and result text are never checkpointed.
+    for(const candidate of candidates){const ref=sourceReference(candidate.url);if(ref&&pending.size<8)pending.add(ref);}
+    await checkpoint('sources_pending');
     let found=[];
-    try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage,attemptBudget});}
-    catch{attempts.push({intent,provider:result.provider,status:'page_error'});await checkpoint('search_finished');continue;}
+    if(!halted()){
+      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage,attemptBudget});}
+      catch{attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
+    }
     for(const p of found)keep(p);
+    for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});
     await checkpoint('search_finished');
   }
   // Search snippets never reach the AI evidence corpus or a durable result.
   // Source-page text stays in memory; return proposals with source refs only.
   await checkpoint('analysis_ready');
+  if(halted())return {ok:false,status:'paused',attempts,coverage:fields(allSources())};
   const evidence=prepareEvidence(book,allSources());
   if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,coverage:fields(allSources())};
   const analysis=await analyzeBook({book,pages:allSources(),coordinator});
