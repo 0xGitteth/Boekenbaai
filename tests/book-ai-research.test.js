@@ -228,6 +228,28 @@ async function main(){
   assert.equal(fragmentResult.claims[0].scope,'work');
   assert.equal(fragmentResult.claims[0].sourceKind,'search_fragment');
   assert.ok(!JSON.stringify(fragmentResult).includes('manege'));
+  // The second search may contain useful new information for a URL
+  // whose original page was already attempted unsuccessfully.
+  const repeatedUrl='https://example.org/repeated',pageReads=[];
+  let searchCount=0;
+  const repeatedExcerpt=await researchBook({book,maxQueries:2,maxPages:4,
+    searcher:{search:async()=>({ok:true,provider:'tavily',pages:[{
+      title:book.title,url:repeatedUrl,snippets:[++searchCount===1?'Een onbruikbaar fragment.':'Testauteur schrijft in Testboek over paarden. De kinderen gaan naar een manege en leren daar samen rijden.']
+    }]})},
+    readPages:async(input,target,options)=>discoverPages(input,target,{...options,fetchPage:async url=>{
+      if(url.endsWith('/robots.txt'))return {status:404,body:''};
+      pageReads.push(url);return {status:404,body:''};
+    }}),
+    coordinator:{ask:async task=>{
+      if(task.purpose==='plan')return {ok:false};
+      const sources=JSON.parse(task.input).sources;
+      assert.equal(sources.length,1);
+      assert.equal(sources[0].sourceKind,'search_fragment');
+      return {ok:true,value:task.validate({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+    }}});
+  assert.equal(searchCount,2);assert.deepEqual(pageReads,[repeatedUrl]);
+  assert.equal(repeatedExcerpt.ok,true);assert.equal(repeatedExcerpt.fragmentSourceCount,1);
+  assert.equal(repeatedExcerpt.claims[0].conceptId,'horses');
   const visitedQueries=[],shares=[],attemptedPages=[];
   const allocation=await researchBook({book,maxQueries:2,maxPages:4,cachedSources:[page],
     searcher:{search:async(_target,intent)=>{visitedQueries.push(intent);return {ok:true,provider:'tavily',pages:[1,2,3,4].map(n=>({title:book.title,url:'https://example.org/'+intent+'/'+n,snippets:[]}))};}},

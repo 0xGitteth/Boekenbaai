@@ -214,10 +214,14 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     const result=await searcher.search(target,intent);
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');break;}
     const candidates=result.pages.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
-    for(const candidate of candidates){
-      if(fragments.size>=4)break;
+    // A repeated URL may carry a new relevant excerpt in a different
+    // search direction. Fetch deduplication must not discard that excerpt.
+    for(const candidate of result.pages){
       const fragment=fragmentPage(target,candidate,result.provider);
-      if(fragment&&!fragments.has(fragment.sourceUrl))fragments.set(fragment.sourceUrl,fragment);
+      if(!fragment||urls.has(fragment.sourceUrl))continue;
+      if(fragments.has(fragment.sourceUrl))continue;
+      if(fragments.size>=4)break;
+      fragments.set(fragment.sourceUrl,fragment);
     }
     // Keep only bounded, unverified candidate references before attempting
     // pages. This lets a paused final search resume without another search

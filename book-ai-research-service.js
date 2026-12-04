@@ -414,6 +414,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash])}));
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
+  const previousAnalysis=Array.isArray(job.result?.analysisMetrics)?job.result.analysisMetrics:[];
   job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
     sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims,
     sourceDiagnostics:(result.sourceDiagnostics||job.checkpoint?.sourceDiagnostics||[]).slice(0,48),
@@ -425,7 +426,9 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     job.state='complete';if(!result.ok)job.error=result.status||'benchmark_unavailable';
     return {ok:true,state:job.state};
   }
-  if(Array.isArray(result.analysisMetrics))job.result.analysisMetrics=result.analysisMetrics.slice(0,job.limits.maxAiRequests);
+  const newAnalysis=Array.isArray(result.analysisMetrics)?result.analysisMetrics:[];
+  if(previousAnalysis.length||newAnalysis.length)
+    job.result.analysisMetrics=[...previousAnalysis,...newAnalysis].slice(0,job.limits.maxAiRequests);
   const beforeRevision=job.revision;
   // The opt-in is server-side only. Preserve the reviewed revision after our
   // own safe metadata writes so unrelated content proposals remain usable.
