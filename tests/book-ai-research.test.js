@@ -55,6 +55,42 @@ async function main(){
   assert.equal(blocked.aiResearchQuota.groq.blocked,true);
   await paid.ask({system:'x',input:'y',validate:x=>x});assert.equal(charges.length,1);
 
+  // Prefer 120B only when both configured, not on single-model benchmarks
+  // or other purposes; one success must not consume a second request.
+  const preferred={...c,models:['openai/gpt-oss-20b','openai/gpt-oss-120b']};
+  const preferredCalls=[],preferredDb={};
+  const makePreferred=(provider=preferred)=>createCoordinator({providers:[provider],commit:async fn=>fn(preferredDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      preferredCalls.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({usage:{total_tokens:30,completion_tokens:20,completion_tokens_details:{reasoning_tokens:5}},choices:[{finish_reason:'stop',message:{content:'{"ok":true}'}}]}));
+    }});
+  const task={system:'test',input:'public metadata',validate:x=>x.ok?x:null};
+  const preferredResult=await makePreferred().ask(task);
+  assert.equal(preferredResult.model,'openai/gpt-oss-120b');
+  assert.equal(preferredCalls.length,1);assert.equal(preferredDb.aiResearchQuota.groq.day.requests,1);
+  assert.deepEqual([preferredResult.metrics[0].httpStatus,preferredResult.metrics[0].completionTokens,preferredResult.metrics[0].reasoningTokens,preferredResult.metrics[0].finishReason],[200,20,5,'stop']);
+  assert.equal((await makePreferred().ask({...task,purpose:'plan'})).model,'openai/gpt-oss-20b');
+  const pinDb={},pinCalls=[];
+  const pinned=createCoordinator({providers:[{...preferred,models:['openai/gpt-oss-20b']}],commit:async fn=>fn(pinDb),now:()=>time,fetchImpl:async(_url,options)=>{
+    pinCalls.push(JSON.parse(options.body).model);
+    return new Response(JSON.stringify({usage:{total_tokens:20},choices:[{message:{content:'{"ok":true}'}}]}));
+  }});
+  assert.equal((await pinned.ask(task)).model,'openai/gpt-oss-20b');assert.deepEqual(pinCalls,['openai/gpt-oss-20b']);
+  // Numeric/allowlisted diagnostics, no raw error messages or generation.
+  const errorDb={};
+  const diagnosticCoordinator=createCoordinator({providers:[c],commit:async fn=>fn(errorDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({error:{type:'invalid_request_error',code:'json_validate_failed',message:'PRIVATE_API_KEY',failed_generation:'PRIVATE_MODEL_TEXT'}}),{status:400})});
+  const failedModel=await diagnosticCoordinator.ask(task);
+  assert.equal(failedModel.ok,false);
+  assert.equal(failedModel.metrics[0].httpStatus,400);
+  assert.equal(failedModel.metrics[0].errorCode,'json_validate_failed');
+  assert.equal(failedModel.metrics[0].errorType,'invalid_request_error');
+  assert.ok(!JSON.stringify(failedModel).includes('PRIVATE_'));
+  const truncatedDb={};
+  const truncated=await createCoordinator({providers:[c],commit:async fn=>fn(truncatedDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({usage:{total_tokens:250,completion_tokens:200,completion_tokens_details:{reasoning_tokens:170}},choices:[{finish_reason:'length',message:{content:'{"ok":true'}}]}))}).ask(task);
+  assert.equal(truncated.ok,false);
+  assert.deepEqual([truncated.metrics[0].status,truncated.metrics[0].finishReason,truncated.metrics[0].completionTokens,truncated.metrics[0].reasoningTokens],['output_limit','length',200,170]);
+  assert.equal(truncatedDb.aiResearchQuota.groq.day.requests,1);
+
   const terms=normalizeSourceTerms({Subjects:['Horses','Animals'],onderwerpen:['Paarden','Baking','Urban exploring'],genre:'Thriller',ignored:'Koken'});
   assert.equal(terms.filter(t=>t.conceptId==='horses').length,1);
   assert.deepEqual(terms.find(t=>t.conceptId==='horses').sourceFields,['Subjects','onderwerpen']);
@@ -121,9 +157,11 @@ async function main(){
     fetchImpl:async(_url,options)=>{
       const payload=JSON.parse(options.body);detailedCalls.push(payload);
       assert.match(payload.messages[0].content,/Schrijf Nederlands/);
-      assert.match(payload.messages[0].content,/summary=2–4 zinnen/);
-      assert.match(payload.messages[0].content,/character=naam én rol\/handeling/);
-      assert.ok(payload.max_completion_tokens>1800&&payload.max_completion_tokens<=2800);
+      assert.match(payload.messages[0].content,/summary: samenhangende samenvatting/);
+      assert.match(payload.messages[0].content,/character: naam en concrete handeling/);
+      assert.match(payload.messages[0].content,/Max 16 relevante claims/);
+      assert.match(payload.messages[0].content,/Motief alleen bij bewijs van herhaling/);
+      assert.ok(payload.max_completion_tokens>2800&&payload.max_completion_tokens<=4096);
       assert.equal(payload.response_format.json_schema.strict,true);
       return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify({claims:[
         {type:'summary',label:'Lilly bereidt een uitvoering voor. Carolien raakt vlak voor een voorstelling geblesseerd.',relevance:'central',sourceId:'s1',quote:'Lilly oefent voor een uitvoering. Carolien verstuikt vlak voor een voorstelling haar voet.'},

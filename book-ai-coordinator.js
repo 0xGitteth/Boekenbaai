@@ -142,7 +142,15 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
     const attempts=[],metrics=[];
     for(const c of providers){
       if(!validConfig(c))continue;
-      for(const model of c.models){
+      const models=[...c.models];
+      // The first successful content benchmark used 120B. Prefer it over
+      // 20B for analysis only, without enabling new models or changing
+      // pinned single-model benchmarks, other providers or planning.
+      if(c.id==='groq'&&purpose==='analysis'){
+        const small=models.indexOf('openai/gpt-oss-20b'),large=models.indexOf('openai/gpt-oss-120b');
+        if(small>=0&&large>small)[models[small],models[large]]=[models[large],models[small]];
+      }
+      for(const model of models){
         if(imageData&&!c.visionModels?.includes(model))continue;
         if(imageData?.length===2&&!c.pairVisionModels?.includes(model))continue;
         // Account-specific upper bound for image token accounting must be
@@ -159,8 +167,14 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
         let outcome='invalid_response',mustBlock=false,reportedTokens=null;
         const startedAt=now(),validationCounts={};
+        let httpStatus=null,completionTokens=null,reasoningTokens=null,finishReason=null,errorType=null,errorCode=null;
+        const safeErrorValues=new Set(['invalid_request_error','authentication_error','permission_error','rate_limit_error','server_error','internal_server_error','json_validate_failed','model_not_found','model_decommissioned','model_permission_blocked_org','model_permission_blocked_project','rate_limit_exceeded','capacity_exceeded','context_length_exceeded']);
         const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:permit.tokens,reportedTokens,
-          elapsedMs:Math.max(0,now()-startedAt),...(Object.keys(validationCounts).length?{validationCounts}:{})});
+          elapsedMs:Math.max(0,now()-startedAt),maxOutputTokens,
+          ...(httpStatus!==null?{httpStatus}:{}),...(completionTokens!==null?{completionTokens}:{}),
+          ...(reasoningTokens!==null?{reasoningTokens}:{}),...(finishReason?{finishReason}:{}),
+          ...(errorType?{errorType}:{}),...(errorCode?{errorCode}:{}),
+          ...(Object.keys(validationCounts).length?{validationCounts}:{})});
         try{
           const body={model,messages:[{role:'system',content:instruction},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
@@ -170,6 +184,16 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           }
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
+          if(Number.isInteger(res.status)&&res.status>=100&&res.status<=599)httpStatus=res.status;
+          // Only fixed, allowlisted diagnostic codes leave this scope. The
+          // error body/message may echo source text, model output or secrets.
+          if(!res.ok){
+            try{
+              const error=(await boundedJson(res,16384))?.error;
+              if(safeErrorValues.has(error?.type))errorType=error.type;
+              if(safeErrorValues.has(error?.code))errorCode=error.code;
+            }catch{}
+          }
           if(res.status===402){outcome='billing_blocked';mustBlock=true;}
           else if(res.status===429)outcome='rate_limited';
           else if(res.status===401||res.status===403){outcome='unauthorized';mustBlock=true;}
@@ -180,8 +204,13 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
             if(Number.isSafeInteger(used)&&used>=0)reportedTokens=used;
             if(!Number.isSafeInteger(used)||used<0||used>permit.tokens){outcome='usage_unverified';mustBlock=true;}
             else{
+              const completion=payload?.usage?.completion_tokens,reasoning=payload?.usage?.completion_tokens_details?.reasoning_tokens;
+              if(Number.isSafeInteger(completion)&&completion>=0&&completion<=used)completionTokens=completion;
+              if(completionTokens!==null&&Number.isSafeInteger(reasoning)&&reasoning>=0&&reasoning<=completionTokens)reasoningTokens=reasoning;
+              const reason=payload?.choices?.[0]?.finish_reason;
+              if(['stop','length','content_filter','tool_calls','function_call'].includes(reason))finishReason=reason;
               const content=payload?.choices?.[0]?.message?.content;
-              if(payload?.choices?.[0]?.finish_reason==='length')outcome='output_limit';
+              if(reason==='length')outcome='output_limit';
               else if(typeof content==='string'&&content.length<=100000){
                 try{
                   const parsed=JSON.parse(content);

@@ -361,6 +361,20 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       }
       const pending=filtered.filter(j=>j.state==='review'&&(j.result?.claims||[]).some(c=>!(j.approvedIds||[]).includes(c.id)));
       const priority=new Set(pending.map(j=>j.id));
+      const modelDiagnostics=metric=>{
+        const parts=[];
+        if(Number.isInteger(metric.httpStatus))parts.push('HTTP '+metric.httpStatus);
+        if(metric.errorType)parts.push(metric.errorType);
+        if(metric.errorCode)parts.push(metric.errorCode);
+        if(metric.finishReason)parts.push('Stopreden: '+metric.finishReason);
+        if(Number.isInteger(metric.maxOutputTokens))parts.push('Uitvoer: '+(metric.completionTokens??'onbekend')+' / '+metric.maxOutputTokens+' tokens');
+        if(Number.isInteger(metric.reasoningTokens))parts.push('Redeneertokens: '+metric.reasoningTokens);
+        const rejects=metric.validationCounts||{};
+        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden'})){
+          if(Number.isInteger(rejects[key])&&rejects[key]>0)parts.push(label+': '+rejects[key]);
+        }
+        return parts.length?' · '+parts.join(' · '):'';
+      };
       for(const job of [...pending,...filtered.filter(j=>!priority.has(j.id))].slice(0,jobLimit)){
         const item=make('section','bb-review__brave-job');
         item.append(make('h5','',job.title+' — '+job.author),make('p','hint',job.error&&job.state==='complete'?'Afgerond zonder bruikbaar resultaat':statusNames[job.state]||job.state),
@@ -368,14 +382,14 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             ' · AI-verzoeken: '+(job.used?.ai||0)+' / '+job.limits.maxAiRequests));
         if(job.benchmark){
           item.append(make('p','hint','Modelbenchmark: '+job.benchmark.provider+' · '+job.benchmark.model),
-            make('p','hint','Bronnen: '+job.benchmark.sourceCount+' · Vergelijkcode: '+job.benchmark.evidenceHash.slice(0,12)+' · Geen automatische verwerking.'));
+            make('p','hint','Bronnen: '+job.benchmark.sourceCount+' · Protocol '+job.benchmark.version+' · Vergelijkcode: '+job.benchmark.evidenceHash+' · Geen automatische verwerking.'));
           const metric=job.result?.benchmarkMetrics?.[0];
-          if(metric)item.append(make('p','hint','Resultaat: '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd.'));
+          if(metric)item.append(make('p','hint','Resultaat: '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
           if(job.error==='benchmark_evidence_changed')item.append(make('p','hint','De opgeslagen bronnen zijn gewijzigd. Er is geen AI-verzoek uitgevoerd.'));
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
         for(const metric of job.result?.analysisMetrics||[]){
-          item.append(make('p','hint','Analyse: '+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd.'));
+          item.append(make('p','hint','Analyse: '+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
         }
         if(job.limits.maxIsbnLookups!==undefined)item.append(make('p','hint','Aanvullende ISBN-bronopvragen: '+(job.used?.isbn||0)+' / '+job.limits.maxIsbnLookups));
         if(job.result)item.append(make('p','hint',Math.max(0,(job.result.sourceCount||0)-(job.result.fragmentSourceCount||0))+' gecontroleerde inhoudelijke bronnen · '+(job.result.fragmentSourceCount||0)+' voorlopige zoekfragmentbronnen.'));

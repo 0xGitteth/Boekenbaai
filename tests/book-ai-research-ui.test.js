@@ -51,7 +51,12 @@ async function main(){
   info={...info,buildCommit:'a'.repeat(40),auto:{knowledge:false,edition:false,cover:false,coverUpgrade:false},
     providers:[{provider:'groq',limits:{requestsPerMinute:1,requestsPerDay:12,requestsPerMonth:48,tokensPerMinute:8000,tokensPerDay:96000,tokensPerMonth:384000}}],
     jobs:[{...job,result:{...job.result,fragmentSourceCount:1,sourceDiagnostics:[{url:'https://example.org/blocked',stage:'page',reason:'not_html',httpStatus:403}],claims:[{...job.result.claims[0],sourceKind:'search_fragment'}]}}]};
+  info.jobs[0].result.analysisMetrics=[{model:'openai/gpt-oss-120b',status:'output_limit',reportedTokens:2200,reservedTokens:8000,httpStatus:200,maxOutputTokens:1800,completionTokens:1800,reasoningTokens:1100,finishReason:'length',validationCounts:{quoteMismatch:2}}];
+  info.jobs.push({id:'benchmark',title:book.title,author:book.author,state:'complete',limits:{maxSearchRequests:0,maxAiRequests:1},used:{search:0,ai:1},benchmark:{provider:'groq',model:'test',sourceCount:2,version:8,evidenceHash:'b'.repeat(64)},result:{benchmarkMetrics:[{status:'provider_error',elapsedMs:1000,reportedTokens:null,reservedTokens:6500,httpStatus:400,errorCode:'json_validate_failed',maxOutputTokens:2800}],claims:[]}});
   await ui.refresh();
+  assert.ok(all(root).some(n=>n.textContent.includes('HTTP 200')&&n.textContent.includes('Uitvoer: 1800 / 1800 tokens')&&n.textContent.includes('Redeneertokens: 1100')&&n.textContent.includes('Citaat niet gevonden: 2')));
+  assert.ok(all(root).some(n=>n.textContent.includes('HTTP 400')&&n.textContent.includes('json_validate_failed')));
+  assert.ok(all(root).some(n=>n.textContent.includes('Protocol 8')&&n.textContent.includes('b'.repeat(64))));
   assert.ok(all(root).some(n=>n.textContent.includes('Live commit: '+info.buildCommit)));
   assert.ok(all(root).some(n=>n.textContent.includes('kennis: uit')));
   assert.ok(all(root).some(n=>n.textContent.includes('Geen toegankelijke HTML-pagina')));
