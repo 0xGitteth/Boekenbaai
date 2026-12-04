@@ -12,7 +12,7 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
-const BENCHMARK_VERSION=3;
+const BENCHMARK_VERSION=4;
 const BENCHMARK_INPUT_BYTES=3800;
 const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -332,7 +332,8 @@ function recordCheckpoint(db,claim,checkpoint,now){
   const pendingUrls=[...new Set((Array.isArray(checkpoint.pendingUrls)?checkpoint.pendingUrls:[]).slice(0,8).map(sourceReference).filter(Boolean))]
     .filter(url=>!urls.includes(url)&&!job.pageAttemptKeys?.includes(digest(url)));
   job.checkpoint={phase:checkpoint.phase,intents,sourceUrls:urls,pendingUrls,pageAttempts,
-    completedSearches:Number.isSafeInteger(checkpoint.completedSearches)?checkpoint.completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,updatedAt:now};
+    completedSearches:Number.isSafeInteger(checkpoint.completedSearches)?checkpoint.completedSearches:(Array.isArray(checkpoint.attempts)?checkpoint.attempts:[]).length,
+    sourceDiagnostics:(checkpoint.sourceDiagnostics||[]).slice(0,48),updatedAt:now};
   job.leaseUntil=now+LEASE_MS;
   return true;
 }
@@ -414,7 +415,8 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
   job.result={status:result.status||'research_error',coverage:result.coverage||{},attempts:result.attempts||[],
-    sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims};
+    sourceCount:result.sourceCount||0,analysisProvider:result.analysisProvider||null,claims,
+    sourceDiagnostics:(result.sourceDiagnostics||job.checkpoint?.sourceDiagnostics||[]).slice(0,48)};
   if(job.benchmark){
     job.result.analysisModel=result.analysisModel||null;
     job.result.benchmarkMetrics=Array.isArray(result.benchmarkMetrics)?result.benchmarkMetrics.slice(0,1):[];
@@ -518,9 +520,10 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
+    return {enabled,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+      analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
-        unit:c.id==='exa'?'microdollars':'credits',blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
+        unit:c.id==='exa'?'microdollars':'credits',limits:{...c.limits},blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
       books,coverUndo:coverUndoView(db,s,hasCoverAsset),jobs:(s?.jobs||[]).slice().reverse().map(j=>{
         const live=(db.books||[]).find(b=>b.id===j.bookId&&workKey(b)===j.identity);
         return publicJob(j,now(),editionView(s,live),coverView(s,live));

@@ -80,6 +80,7 @@ async function main(){
   assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],quote:'niet aanwezig'}]}),null);
   assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'s99'}]}),null);
   assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],type:'bad'}]}),null);
+  assert.deepEqual(proposals(book,evidence,{claims:[...claims.claims,{...claims.claims[0],quote:'niet aanwezig'}]}),p);
   // A bounded corpus is shared across long verified sources and uses the
   // actual JSON encoding, including escaped characters and non-ASCII text.
   const longPages=[{...page,description:'Paarden '+('é"\\😀 '.repeat(400)),researchText:'Eerste bron '.repeat(300)},
@@ -165,6 +166,13 @@ async function main(){
   const character=proposals(book,reviewEvidence,{claims:[{type:'character',label:'Een meisje dat van paarden houdt',relevance:'central',sourceId:'s1',quote:'een meisje dat dol is op paarden'}]});
   assert.equal(character[0].scope,'work');assert.equal(character[0].sourceKind,'analysis');
   assert.equal(character[0].conceptId,null);assert.ok(!JSON.stringify(character).includes('een meisje dat dol is op paarden'));
+  const ballet={title:'Betoverende balletverhalen',author:'Katja Reider',isbn:'9789044727524'};
+  const decoratedHtml='<h1>Lezen is te gek! Betoverende balletverhalen 7+</h1><p>Katja Reider</p><h2>Omschrijving</h2><p>Een bundel verhalen over ballet en dans, bedoeld voor beginnende lezers.</p><p>ISBN: 9789044727524</p>';
+  const decorated=parseResearchPage(decoratedHtml,ballet,'https://example.org/ballet');
+  assert.equal(decorated?.confidence,'isbn');assert.equal(decorated?.title,ballet.title);
+  assert.equal(parseResearchPage(decoratedHtml.replace('Katja Reider','Andere Auteur'),ballet,'https://example.org/ballet'),null);
+  assert.equal(parseResearchPage(decoratedHtml.replace(' 7+',' 2'),ballet,'https://example.org/ballet'),null);
+  assert.equal(parseResearchPage(decoratedHtml.replace('9789044727524','9789048846757'),ballet,'https://example.org/ballet'),null);
   const fetched=[];
   const target=targetFor(book);
   const attemptBudget={remaining:1,visited:new Set(),robots:new Map()};
@@ -173,7 +181,9 @@ async function main(){
     fetched.push(url);
     return url.endsWith('/robots.txt')?{status:404,body:''}:{status:200,body:'<html>not a matching book</html>',finalUrl:url};
   };
-  await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget});
+  const diagnostics=[];
+  await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget,onDiagnostic:x=>diagnostics.push(x)});
+  assert.equal(diagnostics[0].reason,'identity_or_content_mismatch');
   await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget});
   assert.equal(fetched.filter(x=>!x.endsWith('/robots.txt')).length,1,'failed pages consume the shared attempt budget');
   assert.equal(attemptBudget.remaining,0);

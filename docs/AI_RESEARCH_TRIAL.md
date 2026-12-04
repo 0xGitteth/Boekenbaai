@@ -126,3 +126,6 @@ Dit is alleen een profiel voor de eerste proef. Een afzonderlijke betaalde fallb
 | Run / ISBN | Model en corpus | Correct / onjuist / onzeker | Ontbrekende gegevens | Verzoeken en tokens | Duur | Accountverbruik / kosten | Besluit |
 |---|---|---|---|---|---|---|---|
 | Nog niet uitgevoerd | | | | | | | |
+
+
+4 december 2026: de echte productieproef op 9789044727524 gebruikte drie Groq-verzoeken (13.680 gereserveerde tokens) en één Tavily-credit, zonder bruikbare claims of geverifieerde webpagina's; boekrevisie onveranderd. PR #463 corrigeert JSON-uitvoer, analysemetingen en diagnosestatussen. Aanvullend: begrensde bronpogingdiagnostiek zonder brontekst, zichtbare effectieve automatische instellingen en providerplafonds, en een specifiek veilig titelgeval voor de reeks Lezen is te gek met exact ISBN en volledige auteur. Losse ongeldige claims worden afgewezen zonder andere geldig onderbouwde voorstellen te verliezen; benchmarkprotocol 4. Historische afwijsredenen kunnen niet worden teruggehaald. Geen nieuwe externe verzoeken bij deze correctie.

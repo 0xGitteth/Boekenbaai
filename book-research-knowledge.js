@@ -319,9 +319,9 @@ function proposals(book,evidence,output){
   for(const claim of output.claims){
     if(!claim||(!TYPES.has(claim.type)&&!CONTENT_TYPES.has(claim.type))||!relevance.has(claim.relevance)
       ||typeof claim.label!=='string'||!claim.label.trim()||claim.label.length>(CONTENT_TYPES.has(claim.type)?1000:120)
-      ||typeof claim.quote!=='string'||claim.quote.trim().length<3||claim.quote.length>300)return null;
+      ||typeof claim.quote!=='string'||claim.quote.trim().length<3||claim.quote.length>300)continue;
     const source=byId.get(claim.sourceId);
-    if(!source||!norm(source.text).includes(norm(claim.quote)))return null;
+    if(!source||!norm(source.text).includes(norm(claim.quote)))continue;
     const c=TYPES.has(claim.type)?conceptFor(claim.label):null;
     // Exact known concept type wins; new concepts remain proposals.
     const type=c?.type||claim.type,label=c?.label||claim.label.trim();
@@ -330,7 +330,9 @@ function proposals(book,evidence,output){
     items.push({identity:workKey(book),type,label,conceptId:c?.id||null,relevance:claim.relevance,
       sourceUrl:source.url,...(source.provider?{sourceProvider:source.provider}:{}),sourceHash:source.hash,quoteHash:digest(norm(claim.quote)),sourceKind:source.sourceKind,scope:source.scope,status:'proposed'});
   }
-  return items;
+  // Preserve independently valid proposals when another claim is malformed.
+  // An entirely rejected nonempty answer is still a schema failure.
+  return output.claims.length&&!items.length?null:items;
 }
 async function analyzeBook({book,pages,coordinator,maxInputBytes}={}){
   const target=targetFor(book),evidence=prepareAnalysisEvidence(book,pages,maxInputBytes);

@@ -94,7 +94,7 @@ function block(db,c){
 }
 function publicStatus(db,c){
   const x=db.aiResearchQuota?.[c.id];
-  return {provider:c.id,unit:x?.unit||'tokens',enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
+  return {provider:c.id,unit:x?.unit||'tokens',limits:{...c.limits},enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
 }
 async function boundedJson(response,max=1000000){
   if(!response.body||typeof response.body.getReader!=='function')throw Error('invalid_response');
