@@ -113,6 +113,48 @@ async function main(){
     return {ok:true,value:task.validate(claims)};
   }}});
   assert.equal(analysis.value[0].status,'proposed');
+  // Synthetic narrative fixture: distinguish usable plot/person descriptions
+  // from mere names. An accepted mock response is not a live quality test.
+  const narrative={...page,description:'Lilly oefent voor een uitvoering. Carolien verstuikt vlak voor een voorstelling haar voet. De bundel bevat acht verhalen over ballet.',tags:['Ballet']};
+  const detailedDb={},detailedCalls=[];
+  const detailedCoordinator=createCoordinator({providers:[smallCfg],commit:async fn=>fn(detailedDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      const payload=JSON.parse(options.body);detailedCalls.push(payload);
+      assert.match(payload.messages[0].content,/Schrijf Nederlands/);
+      assert.match(payload.messages[0].content,/summary=2–4 zinnen/);
+      assert.match(payload.messages[0].content,/character=naam én rol\/handeling/);
+      assert.ok(payload.max_completion_tokens>1800&&payload.max_completion_tokens<=2800);
+      assert.equal(payload.response_format.json_schema.strict,true);
+      return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify({claims:[
+        {type:'summary',label:'Lilly bereidt een uitvoering voor. Carolien raakt vlak voor een voorstelling geblesseerd.',relevance:'central',sourceId:'s1',quote:'Lilly oefent voor een uitvoering. Carolien verstuikt vlak voor een voorstelling haar voet.'},
+        {type:'character',label:'Lilly oefent voor een uitvoering.',relevance:'important',sourceId:'s1',quote:'Lilly oefent voor een uitvoering.'},
+        {type:'character',label:'Carolien verstuikt haar voet vlak voor een voorstelling.',relevance:'important',sourceId:'s1',quote:'Carolien verstuikt vlak voor een voorstelling haar voet.'},
+        {type:'subject',label:'Ballet',relevance:'central',sourceId:'s1',quote:'over ballet'},
+        {type:'structure',label:'De bundel bevat acht verhalen.',relevance:'important',sourceId:'s1',quote:'De bundel bevat acht verhalen over ballet.'},
+        {type:'character',label:'Verzonnen personage',relevance:'present',sourceId:'s1',quote:'Een verzonnen bronpassage'}
+      ]})}}]}));
+    }});
+  const rich=await analyzeBook({book,pages:[narrative],coordinator:detailedCoordinator,maxInputBytes:3800});
+  assert.equal(rich.ok,true);assert.equal(detailedCalls.length,1);
+  assert.equal(rich.value.length,5);assert.equal(rich.value.find(x=>x.type==='subject').conceptId,'ballet');
+  assert.equal(rich.value.filter(x=>x.type==='character').length,2);
+  assert.ok(rich.value.find(x=>x.type==='summary').label.includes('geblesseerd'));
+  assert.ok(rich.value.every(x=>x.status==='proposed'));
+  assert.equal(rich.metrics[0].validationCounts.quoteMismatch,1);
+  assert.ok(rich.metrics[0].reservedTokens<=8000);
+  // Worst-case compact input with all 12 source IDs still fits the
+  // original 8k TPM cap; the extra output allowance is never unbounded.
+  const many=Array.from({length:12},(_,i)=>({...page,sourceUrl:'https://example.org/source-'+i,description:'Bron '+i+' '+('Een unieke passage met paarden. '.repeat(30))}));
+  const fullDb={};
+  const fullCoordinator=createCoordinator({providers:[smallCfg],commit:async fn=>fn(fullDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      const payload=JSON.parse(options.body);
+      assert.equal(JSON.parse(payload.messages[1].content).sources.length,12);
+      return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:'{"claims":[]}'}}]}));
+    }});
+  const full=await analyzeBook({book,pages:many,coordinator:fullCoordinator,maxInputBytes:3800});
+  assert.equal(full.ok,true);
+  assert.ok(full.metrics[0].reservedTokens<=8000);
   assert.equal((await analyzeBook({book:{...book,themesCleared:true},pages:[page]})).status,'protected_themes');
   assert.equal(validConfig({...config('cloudflare'),accountId:'a'.repeat(32),models:['openai/paid']}),false);
   assert.equal(queryFor(targetFor(book),'isbn'),book.metadataIsbn);
