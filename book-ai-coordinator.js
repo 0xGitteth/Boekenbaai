@@ -118,7 +118,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
   // commit must atomically lock/read/write the database and return only
   // after persistence; use the existing database-write coordinator.
-  async function ask({system,input,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null}={}){
+  async function ask({system,input,schema=null,structuredSystem=null,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null}={}){
     if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
       ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
     // Conservative byte-based input reservation plus protocol overhead.
@@ -147,7 +147,10 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(imageData?.length===2&&!c.pairVisionModels?.includes(model))continue;
         // Account-specific upper bound for image token accounting must be
         // verified before enabling vision. The shared provider ledger is used.
-        const requestTokens=tokens+(imageData?imageData.length*c.visionInputTokenCeiling:0);
+        const structured=c.id==='groq'&&purpose==='analysis'&&['openai/gpt-oss-20b','openai/gpt-oss-120b'].includes(model);
+        const format=structured&&schema?{type:'json_schema',json_schema:{name:'book_claims',strict:true,schema}}:null;
+        const instruction=format&&structuredSystem?structuredSystem:system;
+        const requestTokens=tokens-Buffer.byteLength(system)+Buffer.byteLength(instruction)+(format?Buffer.byteLength(JSON.stringify(format),'utf8'):0)+(imageData?imageData.length*c.visionInputTokenCeiling:0);
         if(requestTokens>200000)continue;
         let permit;
         try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,now:now()}),purpose));}
@@ -155,15 +158,15 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
         let outcome='invalid_response',mustBlock=false,reportedTokens=null;
-        const startedAt=now();
+        const startedAt=now(),validationCounts={};
         const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:permit.tokens,reportedTokens,
-          elapsedMs:Math.max(0,now()-startedAt)});
+          elapsedMs:Math.max(0,now()-startedAt),...(Object.keys(validationCounts).length?{validationCounts}:{})});
         try{
-          const body={model,messages:[{role:'system',content:system},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
+          const body={model,messages:[{role:'system',content:instruction},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
-          if(c.id==='groq'&&purpose==='analysis'&&['openai/gpt-oss-20b','openai/gpt-oss-120b'].includes(model)){
+          if(structured){
             body.reasoning_effort='low';
-            body.response_format={type:'json_object'};
+            body.response_format=format||{type:'json_object'};
           }
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
@@ -183,7 +186,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
                 try{
                   const parsed=JSON.parse(content);
                   outcome='invalid_schema';
-                  const value=validate(parsed);
+                  const value=validate(parsed,validationCounts);
                   if(value!==null&&value!==undefined&&value!==false){
                     metrics.push(metric('ok'));
                     return {ok:true,value,provider:c.id,model,attempts,metrics};
