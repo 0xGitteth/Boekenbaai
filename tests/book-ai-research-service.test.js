@@ -45,6 +45,16 @@ async function main(){
   assert.equal(job.state,'review');assert.equal(job.result.claims.length,1);
   assert.ok(!JSON.stringify(status).includes('mock-ai'));assert.ok(!JSON.stringify(status).includes('private-learner'));
   assert.ok(!JSON.stringify(db.aiBookResearch).includes('Het verhaal gaat over'));
+  // Search-fragment proposals require explicit independent confirmation.
+  const fragDb=structuredClone(db),fragJob=fragDb.aiBookResearch.jobs[0];
+  fragJob.result.claims[0].sourceKind='search_fragment';
+  const fragService=createResearchService({settings,loadDb:()=>fragDb,commit:async fn=>fn(fragDb),now:()=>now,autoSchedule:false});
+  const fragView=fragService.status().jobs[0];
+  const fragApproval={jobId:fragView.id,revision:fragView.reviewRevision,claimIds:[fragView.result.claims[0].id],confirm:true};
+  assert.equal((await fragService.approveClaims(fragApproval,actor)).status,'fragment_confirmation_required');
+  assert.equal(approvedKnowledge(fragDb,fragDb.books[0]).length,0);
+  assert.equal((await fragService.approveClaims({...fragApproval,confirmFragments:true},actor)).ok,true);
+  assert.equal(approvedKnowledge(fragDb,fragDb.books[0])[0].sourceKind,'search_fragment');
   assert.equal((await service.approveClaims({jobId:job.id,revision:'bad',claimIds:[job.result.claims[0].id],confirm:true},actor)).status,'stale_review');
   assert.equal((await service.approveClaims({jobId:job.id,revision:job.reviewRevision,claimIds:[job.result.claims[0].id],confirm:true},actor)).ok,true);
   assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
@@ -404,7 +414,17 @@ async function main(){
   assert.equal(reservePageAttempt(resumeDb,firstClaim.job,'https://example.org/failed',false,now),true);
   assert.equal(reserveForJob(resumeDb,firstClaim.job,'search','',now,()=>({ok:true})).ok,true);
   recordCheckpoint(resumeDb,firstClaim.job,{...checkpoint,pageAttempts:2,pages:[exact]},now);
-  finishJob(resumeDb,firstClaim.job,{ok:false,status:'analysis_unavailable'},now);
+  const firstMetric={provider:'groq',model:'test-model',purpose:'analysis',status:'invalid_schema',reportedTokens:123,reservedTokens:456,elapsedMs:789};
+  assert.equal(reserveForJob(resumeDb,firstClaim.job,'ai','analysis',now,()=>({ok:true})).ok,true);
+  finishJob(resumeDb,firstClaim.job,{ok:false,status:'analysis_unavailable',analysisMetrics:[firstMetric]},now);
+  // A resumed run with no new analysis must also retain the earlier metric.
+  const noNewDb=structuredClone(resumeDb);
+  const noNewView=createResearchService({settings,loadDb:()=>noNewDb,commit:async fn=>fn(noNewDb),now:()=>now,autoSchedule:false});
+  const noNewJob=noNewView.status().jobs[0];
+  assert.equal((await noNewView.resume({jobId:noNewJob.id,revision:noNewJob.resumeRevision,confirm:true},actor)).ok,true);
+  const noNewClaim=claimJob(noNewDb,now);
+  assert.equal(finishJob(noNewDb,noNewClaim.job,{ok:false,status:'paused'},now).ok,true);
+  assert.deepEqual(noNewDb.aiBookResearch.jobs[0].result.analysisMetrics,[firstMetric]);
   const resumed=JSON.parse(JSON.stringify(resumeDb));
   let resumeSearches=0,resumeAnalyses=0,resumePageReads=0;
   const resumeService=createResearchService({settings,loadDb:()=>resumed,commit:async fn=>fn(resumed),now:()=>now,
@@ -429,6 +449,12 @@ async function main(){
   assert.equal(resumed.aiBookResearch.jobs[0].used.pages,3);
   assert.equal(resumed.aiBookResearch.jobs[0].used.search,1);
   assert.equal(resumeService.status().jobs[0].canResume,false);
+  const resumedJob=resumeService.status().jobs[0];
+  assert.equal(resumedJob.used.ai,2);
+  assert.equal(resumedJob.result.analysisMetrics.length,2);
+  assert.deepEqual(resumedJob.result.analysisMetrics[0],firstMetric);
+  assert.equal(resumedJob.result.analysisMetrics[1].reportedTokens,40);
+  assert.equal(resumedJob.result.analysisMetrics[1].status,'ok');
   // A global pause during the final network search must preserve an
   // unattempted URL, not mark the book complete or repeat the search.
   let importPaused=false,pauseSearches=0,pausePages=0,pauseAnalyses=0;

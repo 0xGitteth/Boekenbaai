@@ -308,10 +308,35 @@ function parseResearchPage(html,target,url){
   if(typeof html!=='string'||html.length>700000)return null;
   let location;
   try{location=safeCoverUrl(url);if(location.protocol!=='https:')return null;}catch{return null;}
-  const base=parseBookPage(html,target,location.href);
+  let base=parseBookPage(html,target,location.href);
   const title=normalize(target.title),author=normalize(target.author);
   if(!title||!author)return null;
   const meta=metaFields(html),structured=jsonldBook(html);
+  // Some single-edition product pages decorate the actual title with a
+  // series name or age marker. Accept a bounded known series wrapper only
+  // if the original page independently identifies the exact edition AND
+  // full author. Never relax the legacy edition parser or match sequels.
+  if(!base&&target.isbn){
+    const heading=html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i);
+    const headingText=heading?visibleText(heading[1],350):'';
+    const advertised=cleaned(asOne(structured.name||structured.headline)||meta['og:title']||headingText,350);
+    const series=[asOne(structured.isPartOf),asOne(structured.series),meta['book:series'],'Lezen is te gek']
+      .map(normalize).filter(s=>s.length>=5&&s!==title);
+    const strip=value=>{
+      // Strip only explicit age markers, never a bare volume number.
+      let normalized=normalize(String(value).replace(/\s+\d{1,2}\s*(?:\+|jaar)\s*$/i,''));
+      const prefix=series.find(s=>normalized.startsWith(s+' '));
+      if(prefix)normalized=normalized.slice(prefix.length+1);
+      return normalized;
+    };
+    if(advertised&&strip(advertised)===title&&normalize(advertised)!==title){
+      const candidate=parseBookPage(html,{...target,title:advertised},location.href);
+      const nearby=heading?visibleText(html.slice(heading.index+heading[0].length,heading.index+heading[0].length+1200),450):'';
+      const matchingAuthor=candidate?.author?equivalentAuthorName(candidate.author,target.author)
+        :headingText&&strip(headingText)===title&&(' '+normalize(nearby)+' ').includes(' '+author+' ');
+      if(candidate?.confidence==='isbn'&&matchingAuthor)base={...candidate,title:target.title,author:target.author};
+    }
+  }
   // An exact ISBN cannot override a conflicting explicitly supplied author.
   const sourceAuthorMatches=base?.author&&equivalentAuthorName(base.author,target.author);
   if(base&&base.author&&!sourceAuthorMatches)return null;
@@ -520,7 +545,7 @@ function candidateMayMatch(target,candidate){
     .map(normalize).filter(part=>part.length>=7&&part.split(' ').length>=2)
     .some(part=>(' '+title+' ').includes(' '+part+' '));
 }
-async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},parsePage=parseBookPage,attemptBudget=null}={}) {
+async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},onDiagnostic=()=>{},parsePage=parseBookPage,attemptBudget=null}={}) {
   const candidates=rankPublisherCandidates((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
   const outputs=[];
   const visited=attemptBudget?.visited||new Set(),robots=attemptBudget?.robots||new Map();
@@ -559,18 +584,31 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
     let u;try{u=safeCoverUrl(candidate.url);if(u.protocol!=='https:')continue;}catch{continue;}
     u.hash='';
     if(!await takeAttempt(u.href))continue;
-    if(!(await allowedPage(u.href)))continue;
+    if(!(await allowedPage(u.href))){
+      onDiagnostic({url:u.href,stage:'robots',reason:robots.get(u.origin)===null?'robots_unavailable':'robots_disallowed'});
+      continue;
+    }
     // The AI research job shares one attempted-page budget across queries;
     // count failed candidates and redirect destinations, not just successes.
     const allowRedirect=attemptBudget?async url=>{
       let next;
       try{next=safeCoverUrl(url);if(next.protocol!=='https:')return false;next.hash='';}catch{return false;}
-      return await takeAttempt(next.href)&&await allowedPage(next.href);
+      if(!await takeAttempt(next.href)){
+        onDiagnostic({url:u.href,stage:'redirect',reason:'redirect_budget_or_duplicate'});return false;
+      }
+      const allowed=await allowedPage(next.href);
+      if(!allowed)onDiagnostic({url:next.href,stage:'robots',reason:robots.get(next.origin)===null?'robots_unavailable':'robots_disallowed'});
+      else onDiagnostic({url:next.href,stage:'redirect',reason:'redirect_followed'});
+      return allowed;
     }:allowedPage;
     const page=await readPage(u.href,{allowRedirect});
     if(!page||page.error)onFailure('source_unavailable',failureDetail(u.href,'page',page));
-    if(!page?.body)continue;
+    if(page?.error||!page?.body){
+      onDiagnostic(failureDetail(u.href,'page',page));
+      continue;
+    }
     const parsed=parsePage(page.body,target,page.finalUrl||u.href);
+    onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:parsed?'verified':'identity_or_content_mismatch',httpStatus:page.status,elapsedMs:page.elapsedMs});
     if(parsed)outputs.push(parsed);
   }
   return outputs;

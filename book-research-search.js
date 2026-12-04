@@ -1,7 +1,7 @@
 'use strict';
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
-const {discoverPages,parseResearchPage,candidateMayMatch}=require('./book-brave-fetch');
+const {discoverPages,parseResearchPage,candidateMayMatch,normalize,sameWorkTitle}=require('./book-brave-fetch');
 const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'beschrijving samenvatting uitgever',
@@ -35,11 +35,35 @@ function candidateRows(payload,provider){
     url.hash='';
     if(seen.has(url.href))continue;
     seen.add(url.href);
-    const fragments=provider==='tavily'?[item.content]:Array.isArray(item.highlights)?item.highlights:[];
+    const fragments=provider==='tavily'&&typeof item.content==='string'?item.content.split(/\[\s*\.{3}\s*\]/):Array.isArray(item.highlights)?item.highlights:[];
     const snippets=fragments.filter(x=>typeof x==='string').slice(0,6).map(x=>x.slice(0,1000));
     pages.push({title:item.title.slice(0,350),url:url.href,snippets});
   }
   return pages;
+}
+// Public search excerpts are a lower-confidence, work-level source, never
+// an edition check. A fragment must identify the work within the same
+// chunk or a matching result heading plus the full author in that chunk.
+// Keep the text in this run only; it must not enter page/edition checkpoints.
+function fragmentPage(target,candidate,provider){
+  if(provider!=='tavily'||!target||!candidate)return null;
+  const url=sourceReference(candidate.url);
+  const title=normalize(target.title),author=normalize(target.author);
+  if(!url||title.length<5||!author||!Array.isArray(candidate.snippets))return null;
+  const exactHeading=sameWorkTitle(target.title,candidate.title,target.author);
+  const has=(text,value)=>(' '+text+' ').includes(' '+value+' ');
+  const relevant=candidate.snippets.slice(0,3).filter(raw=>{
+    if(typeof raw!=='string'||raw.trim().length<80)return false;
+    const text=normalize(raw);
+    if(!has(text,author))return false;
+    if(exactHeading)return true;
+    // Search result lists need stronger, local identity than a title
+    // substring. Do not join disjoint chunks to manufacture identity.
+    return title.length>=12&&title.includes(' ')&&(has(text,author+' '+title)||has(text,title+' '+author)||has(text,title+' door '+author)||has(text,title+' van '+author));
+  });
+  const researchText=relevant.map(raw=>raw.trim().slice(0,650)).join('\n').slice(0,1500);
+  return researchText?{title:target.title,author:target.author,isbn:'',confidence:'title_author',
+    sourceUrl:url,sourceKind:'search_fragment',searchProvider:'tavily',researchText}:null;
 }
 function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=15000,reserveGate=(_db,run)=>run()}={}){
   if(typeof commit!=='function')throw Error('durable_commit_required');
@@ -129,7 +153,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x))),attempts=[];
   const priorCompleted=resumeFrom?.completedSearches||0;
   const cached=Array.isArray(cachedSources)?cachedSources.slice(0,6):[];
+  const fragments=new Map();
   const allSources=()=>[...pages,...cached];
+  const analysisSources=()=>[...allSources(),...[...fragments.values()].filter(p=>!urls.has(p.sourceUrl))];
   const keep=p=>{
     if(!p||typeof p.sourceUrl!=='string'||urls.has(p.sourceUrl)||pages.length>=maxPages)return;
     // The guarded parser is responsible for matching the identity. Initial
@@ -139,6 +165,16 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   for(const p of initialPages.slice(0,maxPages))keep(p);
   const priorPageAttempts=resumeFrom?.pageAttempts||0;
   if(!Number.isSafeInteger(priorPageAttempts)||priorPageAttempts<0||priorPageAttempts>maxPages)return {ok:false,status:'invalid_checkpoint'};
+  // Only bounded diagnostics, not raw snippets, response bodies or errors.
+  const sourceDiagnostics=Array.isArray(resumeFrom?.sourceDiagnostics)?resumeFrom.sourceDiagnostics.slice(0,48):[];
+  const diagnostic=entry=>{
+    const url=sourceReference(entry?.url);
+    if(!url||sourceDiagnostics.length>=48)return;
+    const safeCode=value=>typeof value==='string'&&/^[a-z0-9_]{1,60}$/i.test(value)?value:'unknown';
+    sourceDiagnostics.push({url,stage:safeCode(entry.stage),reason:safeCode(entry.reason),
+      ...(Number.isInteger(entry.httpStatus)?{httpStatus:entry.httpStatus}:{}),
+      ...(Number.isFinite(entry.elapsedMs)&&entry.elapsedMs>=0?{elapsedMs:Math.round(entry.elapsedMs)}:{})});
+  };
   let pauseObserved=false;
   const halted=()=>pauseObserved||isPaused();
   const pending=new Set((resumeFrom?.pendingUrls||[]).map(sourceReference).filter(Boolean).slice(0,8));
@@ -149,7 +185,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     return allowed===true;
   }};
   async function checkpoint(phase){
-    if(await onCheckpoint({phase,intents:[...used],pages,attempts,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
+    if(await onCheckpoint({phase,intents:[...used],pages,attempts,sourceDiagnostics,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
       throw Error('checkpoint_not_saved');
   }
   // No raw source body is kept in the durable job. On resume, revalidate
@@ -161,7 +197,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
       attemptBudget.revalidating=true;
       try{
         const found=await readPages({pages:refs.map(url=>({url,title:target.title,snippets:[target.author]}))},target,
-          {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget});
+          {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget,onDiagnostic:diagnostic});
         for(const p of found)keep(p);
         for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
       }finally{attemptBudget.revalidating=false;}
@@ -178,30 +214,47 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     const result=await searcher.search(target,intent);
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');break;}
     const candidates=result.pages.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
+    // A repeated URL may carry a new relevant excerpt in a different
+    // search direction. Fetch deduplication must not discard that excerpt.
+    for(const candidate of result.pages){
+      const fragment=fragmentPage(target,candidate,result.provider);
+      if(!fragment||urls.has(fragment.sourceUrl))continue;
+      if(fragments.has(fragment.sourceUrl))continue;
+      if(fragments.size>=4)break;
+      fragments.set(fragment.sourceUrl,fragment);
+    }
     // Keep only bounded, unverified candidate references before attempting
     // pages. This lets a paused final search resume without another search
     // charge. Snippets and result text are never checkpointed.
     for(const candidate of candidates){const ref=sourceReference(candidate.url);if(ref&&pending.size<8)pending.add(ref);}
     await checkpoint('sources_pending');
-    let found=[];
+    let found=[],pageError=false;
     if(!halted()){
-      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage,attemptBudget});}
-      catch{attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
+      // Reserve a share of the remaining attempted-page allowance for each
+      // still possible search direction. A failed candidate or redirect must
+      // not consume all page attempts before the next search can run.
+      const share=Math.min(attemptBudget.remaining,Math.ceil(attemptBudget.remaining/Math.max(1,maxQueries-used.size+1)));
+      const queryBudget={...attemptBudget,remaining:share};
+      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic});}
+      catch{pageError=true;}
+      finally{attemptBudget.remaining-=share-queryBudget.remaining;}
+      if(pageError){attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
     }
     for(const p of found)keep(p);
     for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});
     await checkpoint('search_finished');
   }
-  // Search snippets never reach the AI evidence corpus or a durable result.
-  // Source-page text stays in memory; return proposals with source refs only.
+  // Relevant public excerpts may inform explicitly marked review proposals;
+  // no excerpt text enters the durable checkpoint or edition/cover evidence.
   await checkpoint('analysis_ready');
-  if(halted())return {ok:false,status:'paused',attempts,coverage:fields(allSources())};
-  const evidence=prepareAnalysisEvidence(book,allSources(),maxInputBytes);
-  if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,coverage:fields(allSources())};
-  const analysis=await analyzeBook({book,pages:allSources(),coordinator,maxInputBytes});
-  if(!analysis.ok)return {ok:false,status:'analysis_unavailable',attempts,coverage:fields(allSources())};
-  return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,coverage:fields(allSources()),claims:analysis.value,
-    analysisProvider:analysis.provider||null,sourceCount:evidence.length};
+  if(halted())return {ok:false,status:'paused',attempts,sourceDiagnostics,coverage:fields(allSources())};
+  const evidence=prepareAnalysisEvidence(book,analysisSources(),maxInputBytes);
+  if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
+  const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes});
+  const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,analysisMetrics:analysis.metrics||[]};
+  if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
+  return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims:analysis.value,
+    analysisProvider:analysis.provider||null,...analysisDetails};
 }
 module.exports={INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};

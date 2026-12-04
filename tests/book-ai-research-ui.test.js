@@ -32,7 +32,7 @@ async function main(){
   const go=all(root).find(n=>n.textContent==='AI-proef starten');assert.equal(go.disabled,false);
   await go.fire('click');
   const posted=calls.find(c=>c.url.endsWith('/start'));
-  assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:3,maxSearchRequests:4,maxAiRequests:4,maxPages:6,maxCoverCandidates:3,maxIsbnLookups:4}});
+  assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:2,maxSearchRequests:2,maxAiRequests:1,maxPages:4,maxCoverCandidates:0,maxIsbnLookups:0}});
   const modelSelect=all(root).find(n=>n['aria-label']==='AI-model voor benchmark');
   modelSelect.value=JSON.stringify(['groq','test']);await modelSelect.fire('change');
   const benchStart=all(root).find(n=>n.textContent==='Modelbenchmark starten');assert.equal(benchStart.disabled,false);
@@ -48,6 +48,18 @@ async function main(){
   await refreshedApprove.fire('click');
   assert.deepEqual(calls.find(c=>c.url.endsWith('/approve')).body,{confirm:true,jobId:'job',revision:'review',claimIds:['claim']});
   assert.equal(all(root).find(n=>n.tag==='a').href,'https://example.org/book');
+  info={...info,buildCommit:'a'.repeat(40),auto:{knowledge:false,edition:false,cover:false,coverUpgrade:false},
+    providers:[{provider:'groq',limits:{requestsPerMinute:1,requestsPerDay:12,requestsPerMonth:48,tokensPerMinute:8000,tokensPerDay:96000,tokensPerMonth:384000}}],
+    jobs:[{...job,result:{...job.result,fragmentSourceCount:1,sourceDiagnostics:[{url:'https://example.org/blocked',stage:'page',reason:'not_html',httpStatus:403}],claims:[{...job.result.claims[0],sourceKind:'search_fragment'}]}}]};
+  await ui.refresh();
+  assert.ok(all(root).some(n=>n.textContent.includes('Live commit: '+info.buildCommit)));
+  assert.ok(all(root).some(n=>n.textContent.includes('kennis: uit')));
+  assert.ok(all(root).some(n=>n.textContent.includes('Geen toegankelijke HTML-pagina')));
+  assert.ok(all(root).some(n=>n.textContent.includes('Voorlopig zoekfragment')));
+  const fragmentCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
+  fragmentCheck.checked=true;await fragmentCheck.fire('change');
+  await all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan').fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/approve')).at(-1).body.confirmFragments,true);
   info={...info,jobs:[{...job,state:'paused',canResume:true,resumeRevision:'resume-revision'}]};
   await ui.refresh();
   const resume=all(root).find(n=>n.textContent==='Onderzoek hervatten binnen resterende limieten');

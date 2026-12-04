@@ -92,9 +92,13 @@ function block(db,c){
   const entry=db.aiResearchQuota?.[c.id];
   if(entry&&entry.account===c.quotaAccount)entry.blocked=true;
 }
+function publicLimits(c){
+  const keys=['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth'];
+  return Object.fromEntries(keys.filter(k=>cap(c?.limits?.[k],1000000000)).map(k=>[k,c.limits[k]]));
+}
 function publicStatus(db,c){
   const x=db.aiResearchQuota?.[c.id];
-  return {provider:c.id,unit:x?.unit||'tokens',enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
+  return {provider:c.id,unit:x?.unit||'tokens',limits:publicLimits(c),enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
 }
 async function boundedJson(response,max=1000000){
   if(!response.body||typeof response.body.getReader!=='function')throw Error('invalid_response');
@@ -157,6 +161,10 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         try{
           const body={model,messages:[{role:'system',content:system},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
+          if(c.id==='groq'&&purpose==='analysis'&&['openai/gpt-oss-20b','openai/gpt-oss-120b'].includes(model)){
+            body.reasoning_effort='low';
+            body.response_format={type:'json_object'};
+          }
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
           if(res.status===402){outcome='billing_blocked';mustBlock=true;}
@@ -170,9 +178,12 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
             if(!Number.isSafeInteger(used)||used<0||used>permit.tokens){outcome='usage_unverified';mustBlock=true;}
             else{
               const content=payload?.choices?.[0]?.message?.content;
-              if(typeof content==='string'&&content.length<=100000){
+              if(payload?.choices?.[0]?.finish_reason==='length')outcome='output_limit';
+              else if(typeof content==='string'&&content.length<=100000){
                 try{
-                  const value=validate(JSON.parse(content));
+                  const parsed=JSON.parse(content);
+                  outcome='invalid_schema';
+                  const value=validate(parsed);
                   if(value!==null&&value!==undefined&&value!==false){
                     metrics.push(metric('ok'));
                     return {ok:true,value,provider:c.id,model,attempts,metrics};
@@ -191,11 +202,11 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         }
         // A provider-wide quota or network issue should not be retried on
         // every model; only a malformed answer may benefit from another model.
-        if(outcome!=='invalid_response')break;
+        if(!['invalid_response','invalid_schema','output_limit'].includes(outcome))break;
       }
     }
     return {ok:false,status:'no_provider',attempts,metrics};
   }
   return {ask};
 }
-module.exports={validConfig,reserve,reserveBudget,block,publicStatus,createCoordinator,boundedJson};
+module.exports={validConfig,reserve,reserveBudget,block,publicStatus,publicLimits,createCoordinator,boundedJson};
