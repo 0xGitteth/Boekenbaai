@@ -7,6 +7,7 @@ const dns=require('node:dns').promises;
 const {safeCoverUrl,publicIPv4}=require('./lib/cover-assets');
 const {normalizeIsbn,isValidIsbn,toIsbn13,normalizeLanguage}=require('./isbn-lookup-core-impl');
 const {narrativeDescription}=require('./book-brave-description');
+const {equivalentAuthorName}=require('./book-import-autonomy');
 
 function cleaned(value,max=600) {
   return String(value??'').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,max);
@@ -300,6 +301,56 @@ function parseBookPage(html,target,url) {
     publisher:cleaned(asOne(book.publisher),180),publishedYear,language,pageCount,
     confidence:exactIsbn?'isbn':'title_author',origin:location.hostname,sourceUrl:location.href};
 }
+// Separate work-level reading of book reviews/analyses. The legacy edition
+// parser remains unchanged. Never use review article text to fill edition
+// facts. Require an exact book heading and full author, not a title substring.
+function parseResearchPage(html,target,url){
+  if(typeof html!=='string'||html.length>700000)return null;
+  let location;
+  try{location=safeCoverUrl(url);if(location.protocol!=='https:')return null;}catch{return null;}
+  const base=parseBookPage(html,target,location.href);
+  const title=normalize(target.title),author=normalize(target.author);
+  if(!title||!author)return null;
+  const meta=metaFields(html),structured=jsonldBook(html);
+  // An exact ISBN cannot override a conflicting explicitly supplied author.
+  const sourceAuthorMatches=base?.author&&equivalentAuthorName(base.author,target.author);
+  if(base&&base.author&&!sourceAuthorMatches)return null;
+  if(base&&(base.confidence==='isbn'||(sameWorkTitle(target.title,base.title,target.author)&&sourceAuthorMatches))){
+    const sourceTerms={};
+    const values=x=>(Array.isArray(x)?x:[x]).map(asOne).filter(x=>typeof x==='string'&&x.trim()).slice(0,40);
+    for(const [key,value] of Object.entries({
+      subjects:structured.subjects||structured.subject||structured.about||meta.subject,
+      topics:structured.topics||structured.topic||meta.topics,
+      categories:structured.category||structured.categories||meta.category,
+      keywords:structured.keywords||meta.keywords,genre:structured.genre
+    })){
+      const terms=values(value);
+      if(terms.length)sourceTerms[key]=terms;
+    }
+    return {...base,title:target.title,author:target.author,sourceTerms};
+  }
+  const h1=html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i);
+  if(!h1)return null;
+  const heading=normalize(visibleText(h1[1],500));
+  const lead=heading.match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?: nederlands| engels)?\s+(.+)$/);
+  if(!lead)return null;
+  const full=[title+' '+author,title+' door '+author,title+' van '+author,author+' '+title];
+  const article=html.match(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/i)
+    ||html.match(/<main\b[^>]*>([\s\S]*?)<\/main\s*>/i);
+  if(!article)return null;
+  const body=article[1].replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ')
+    .split(/<h[2-6]\b[^>]*>\s*(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen)\b/i)[0];
+  const researchText=visibleText(body,5000);
+  const labelledAuthor=normalize(researchText.slice(0,500));
+  if(!full.includes(lead[1])&&!(lead[1]===title&&
+    (' '+labelledAuthor+' ').includes(' auteur '+author+' ')))return null;
+  if(researchText.length<90)return null;
+  // A review can describe a work, not its specific paperback/hardback.
+  // Never emit its ISBN, page count, cover, year, etc. as edition evidence.
+  return {title:target.title,author:target.author,isbn:'',confidence:'title_author',
+    sourceUrl:location.href,origin:location.hostname,sourceKind:'analysis',
+    description:'',tags:[],researchText};
+}
 // Race non-abortable DNS/policy promises against the same end-to-end deadline.
 // Late resolutions/rejections are handled without opening another connection.
 function beforeAbort(signal,operation){
@@ -469,9 +520,18 @@ function candidateMayMatch(target,candidate){
     .map(normalize).filter(part=>part.length>=7&&part.split(' ').length>=2)
     .some(part=>(' '+title+' ').includes(' '+part+' '));
 }
-async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{}}={}) {
+async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},parsePage=parseBookPage,attemptBudget=null}={}) {
   const candidates=rankPublisherCandidates((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
-  const outputs=[];const visited=new Set();const robots=new Map();
+  const outputs=[];
+  const visited=attemptBudget?.visited||new Set(),robots=attemptBudget?.robots||new Map();
+  async function takeAttempt(url){
+    if(visited.has(url))return false;
+    if(attemptBudget&&(!Number.isSafeInteger(attemptBudget.remaining)||attemptBudget.remaining<=0))return false;
+    if(attemptBudget?.reserve&&await attemptBudget.reserve(url,attemptBudget.revalidating===true)!==true)return false;
+    visited.add(url);
+    if(attemptBudget)attemptBudget.remaining--;
+    return true;
+  }
   async function readPage(url,options){
     const started=Date.now();
     try{return {...(await fetchPage(url,options)||{error:'request_error'}),elapsedMs:Date.now()-started};}
@@ -493,16 +553,24 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
     return robots.get(root)!==null && robotsAllowed(robots.get(root),u.pathname+u.search);
   }
   for(const candidate of candidates){
-    if(outputs.length>=maxPages)break;
+    if(outputs.length>=maxPages||(attemptBudget&&attemptBudget.remaining<=0))break;
     // Search metadata is only used for coarse preselection.
     if(!candidateMayMatch(target,candidate))continue;
     let u;try{u=safeCoverUrl(candidate.url);if(u.protocol!=='https:')continue;}catch{continue;}
-    if(visited.has(u.href))continue;visited.add(u.href);
+    u.hash='';
+    if(!await takeAttempt(u.href))continue;
     if(!(await allowedPage(u.href)))continue;
-    const page=await readPage(u.href,{allowRedirect:allowedPage});
+    // The AI research job shares one attempted-page budget across queries;
+    // count failed candidates and redirect destinations, not just successes.
+    const allowRedirect=attemptBudget?async url=>{
+      let next;
+      try{next=safeCoverUrl(url);if(next.protocol!=='https:')return false;next.hash='';}catch{return false;}
+      return await takeAttempt(next.href)&&await allowedPage(next.href);
+    }:allowedPage;
+    const page=await readPage(u.href,{allowRedirect});
     if(!page||page.error)onFailure('source_unavailable',failureDetail(u.href,'page',page));
     if(!page?.body)continue;
-    const parsed=parseBookPage(page.body,target,page.finalUrl||u.href);
+    const parsed=parsePage(page.body,target,page.finalUrl||u.href);
     if(parsed)outputs.push(parsed);
   }
   return outputs;
@@ -517,4 +585,4 @@ function selectImageResult(images,target) {
   return '';
 }
 module.exports={normalize,sameWorkTitle,matchTitleAuthor,parseMonthlyRemaining,queryFor,fetchBrave,
-  parseBookPage,fetchHtml,robotsAllowed,discoverPages,selectImageResult,rankPublisherCandidates,candidateMayMatch};
+  parseBookPage,parseResearchPage,fetchHtml,robotsAllowed,discoverPages,selectImageResult,rankPublisherCandidates,candidateMayMatch};

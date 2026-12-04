@@ -1,6 +1,6 @@
 'use strict';
 const {createHash}=require('node:crypto');
-const {workKey,isbnOf}=require('./book-free-metadata');
+const {researchEditionDisagreement,RESEARCH_EDITION_FIELDS,workKey,isbnOf}=require('./book-free-metadata');
 const {getCheck}=require('./book-enrichment-trial');
 const {comparison}=require('./book-enrichment-comparison');
 const {updateFromPages}=require('./book-brave-page-apply');
@@ -88,6 +88,9 @@ function projectTrial(db,job,books,failedCovers=new Set()){
   const pages=steps.flatMap(step=>step.pages||[]);
   const blockedFields=new Set([...steps.flatMap(step=>step.blockedFields||[]),
     ...verifiedEditionConflicts(isbnOf(books[0]),pages)]);
+  for(const book of books)for(const field of RESEARCH_EDITION_FIELDS){
+    if(researchEditionDisagreement(db,book,field,book[field])||pages.some(p=>p?.confidence==='isbn'&&researchEditionDisagreement(db,book,field,p[field])))blockedFields.add(field);
+  }
   const update=updateFromPages(clone,{key,bookIds:books.map(b=>b.id)},pages,{
     imageUrl:steps.find(step=>step.imageUrl)?.imageUrl||'',failedCovers,blockedFields});
   for(const [id,evidence] of Object.entries(update.evidenceByBook||{}))

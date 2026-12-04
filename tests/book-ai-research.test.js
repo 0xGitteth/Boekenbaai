@@ -1,0 +1,199 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
+const {parseResearchPage,parseBookPage,discoverPages}=require('../book-brave-fetch');
+const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
+const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
+const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
+async function main(){
+  const time=Date.UTC(2026,11,3,12), db={};
+  const c=config();
+  assert.equal(validConfig({...c,freeOnlyVerified:false}),false);
+  assert.equal(validConfig({...config('openrouter'),models:['paid/model']}),false);
+  assert.equal(validConfig({...config('openrouter'),models:['openrouter/free']}),false);
+  assert.equal(reserve(db,{...c,enabled:false},{tokens:100,now:time}).ok,false);
+  assert.equal(db.aiResearchQuota,undefined);
+  assert.equal(reserve(db,c,{tokens:100,now:time}).ok,true);
+  assert.equal(reserve(db,{...c,models:['another-model']},{tokens:100,now:time}).ok,true);
+  assert.equal(reserve(db,c,{tokens:100,now:time+10}).status,'quota');
+  const corrupted=JSON.parse(JSON.stringify(db));corrupted.aiResearchQuota.groq=null;
+  assert.equal(reserve(corrupted,c,{tokens:100,now:time}).status,'invalid_ledger');
+  const corruptedDate=JSON.parse(JSON.stringify(db));corruptedDate.aiResearchQuota.groq.day.key='invalid';
+  assert.equal(reserve(corruptedDate,c,{tokens:100,now:time}).status,'invalid_ledger');
+  const restored=JSON.parse(JSON.stringify(db));
+  assert.equal(reserve(restored,c,{tokens:100,now:time+60000}).ok,true);
+  assert.equal(reserve(restored,{...c,quotaAccount:'changed'},{tokens:100,now:time+60001}).status,'invalid_ledger');
+  assert.equal(reserve(restored,c,{tokens:100,now:time-1}).status,'invalid_ledger');
+  assert.equal(reserve(restored,c,{tokens:100,now:time+60001}).ok,true);
+  assert.equal(reserve(restored,c,{tokens:100,now:time+120000}).status,'quota');
+  assert.equal(reserve(restored,c,{tokens:100,now:time+86400000}).ok,true);
+  assert.equal(reserve(restored,c,{tokens:100,now:time+86400001}).ok,true);
+  assert.equal(reserve(restored,c,{tokens:100,now:time+172800000}).status,'quota');
+  assert.equal(reserve(restored,c,{tokens:100,now:Date.UTC(2027,0,1)}).ok,true);
+
+  const state={}, calls=[];
+  const cf={...config('cloudflare'),accountId:'a'.repeat(32),models:['@cf/test/model']};
+  const coordinator=createCoordinator({providers:[c,cf],commit:async fn=>fn(state),now:()=>time,
+    fetchImpl:async(url,options)=>{
+      calls.push({url,body:JSON.parse(options.body)});
+      assert.equal(state.aiResearchQuota[url.includes('groq')?'groq':'cloudflare'].day.requests,1);
+      if(url.includes('groq'))return new Response('{}',{status:429});
+      return new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:'{"ok":true}'}}]}),{status:200});
+    }});
+  const result=await coordinator.ask({system:'test',input:'public metadata',validate:x=>x.ok?x:null});
+  assert.equal(result.ok,true);assert.equal(result.provider,'cloudflare');assert.equal(calls.length,2);
+  assert.deepEqual(result.metrics.map(x=>[x.provider,x.model,x.status,x.reportedTokens]),[['groq','test-model','rate_limited',null],['cloudflare','@cf/test/model','ok',30]]);
+  assert.ok(result.metrics.every(x=>x.reservedTokens>=30&&x.elapsedMs>=0));
+  assert.ok(!JSON.stringify(result.metrics).includes('mock-only'));
+  assert.equal(calls[0].body.max_completion_tokens,1000);assert.equal(calls[1].body.max_tokens,1000);
+  assert.ok(!JSON.stringify(state).includes('mock-only'));
+  const failed=createCoordinator({providers:[c],commit:async()=>{throw Error('disk');},fetchImpl:async()=>{throw Error('unexpected network');}});
+  assert.equal((await failed.ask({system:'x',input:'y',validate:x=>x})).status,'ledger_unavailable');
+  const blocked={}, charges=[];
+  const paid=createCoordinator({providers:[c],commit:async f=>f(blocked),now:()=>time,fetchImpl:async()=>{charges.push(1);return new Response('{}',{status:402});}});
+  assert.equal((await paid.ask({system:'x',input:'y',validate:x=>x})).ok,false);
+  assert.equal(blocked.aiResearchQuota.groq.blocked,true);
+  await paid.ask({system:'x',input:'y',validate:x=>x});assert.equal(charges.length,1);
+
+  const terms=normalizeSourceTerms({Subjects:['Horses','Animals'],onderwerpen:['Paarden','Baking','Urban exploring'],genre:'Thriller',ignored:'Koken'});
+  assert.equal(terms.filter(t=>t.conceptId==='horses').length,1);
+  assert.deepEqual(terms.find(t=>t.conceptId==='horses').sourceFields,['Subjects','onderwerpen']);
+  assert.ok(terms.some(t=>t.label==='Urban exploring'&&t.conceptId===null));
+  assert.equal(matchesConcept('horses','animals'),true);
+  assert.equal(matchesConcept('animals','horses'),false);
+  assert.equal(matchesConcept('baking','cooking'),false);
+  const book={title:'Testboek',author:'Testauteur',metadataIsbn:'9789048846757',barcode:'secret',loans:['private'],personalNotes:'private'};
+  const page={title:book.title,author:book.author,isbn:book.metadataIsbn,confidence:'isbn',sourceUrl:'https://example.org/book?tracking=x',description:'Dit boek gaat over paarden en vriendschap.',tags:['Horses']};
+  assert.deepEqual(Object.keys(targetFor(book)),['title','author','isbn']);
+  assert.equal(targetFor({...book,personalLoanOnly:true}),null);
+  const evidence=prepareEvidence(book,[page,{...page,isbn:'9789048863228'},{...page,author:'wrong',sourceUrl:'https://other.example/book'}]);
+  assert.equal(evidence.length,1);assert.equal(evidence[0].url,page.sourceUrl);
+  const queryPages=prepareEvidence(book,[
+    {...page,sourceUrl:'https://example.org/catalog?record=123'},
+    {...page,sourceUrl:'https://example.org/catalog?record=456',description:'Een andere gecontroleerde beschrijving.'},
+    {...page,sourceUrl:'https://example.org/catalog?session_token=private',description:'Onveilige verwijzing.'}
+  ]);
+  assert.deepEqual(queryPages.map(p=>p.url),['https://example.org/catalog?record=123','https://example.org/catalog?record=456']);
+  const claims={claims:[{type:'theme',label:'Horses',relevance:'central',sourceId:'s1',quote:'paarden'}]};
+  const p=proposals(book,evidence,claims);
+  assert.equal(p[0].type,'subject');assert.equal(p[0].status,'proposed');assert.equal(p[0].conceptId,'horses');
+  assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],quote:'niet aanwezig'}]}),null);
+  assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'s99'}]}),null);
+  assert.equal(proposals(book,evidence,{claims:[{...claims.claims[0],type:'bad'}]}),null);
+  // A bounded corpus is shared across long verified sources and uses the
+  // actual JSON encoding, including escaped characters and non-ASCII text.
+  const longPages=[{...page,description:'Paarden '+('é"\\😀 '.repeat(400)),researchText:'Eerste bron '.repeat(300)},
+    {...page,sourceUrl:'https://example.org/other',description:'Vriendschap '+('ë"\\😀 '.repeat(400)),researchText:'Tweede bron '.repeat(300)}];
+  const compact=prepareAnalysisEvidence(book,longPages,3800);
+  assert.equal(compact.length,2);
+  assert.ok(compact[0].text.includes('Paarden')&&compact[1].text.includes('Vriendschap'));
+  assert.ok(compact.every(e=>e.hash===require('node:crypto').createHash('sha256').update(e.text).digest('hex')));
+  const smallDb={},smallCalls=[];
+  const smallCfg={...c,limits:{...c.limits,tokensPerMinute:8000}};
+  const smallCoordinator=createCoordinator({providers:[smallCfg],commit:async fn=>fn(smallDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      const payload=JSON.parse(options.body);smallCalls.push(payload);
+      assert.ok(Buffer.byteLength(payload.messages[1].content,'utf8')<=3800);
+      assert.equal(JSON.parse(payload.messages[1].content).sources.length,2);
+      return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify(claims)}}]}));
+    }});
+  assert.equal((await analyzeBook({book,pages:longPages,coordinator:smallCoordinator,maxInputBytes:3800})).ok,true);
+  assert.equal(smallCalls.length,1);assert.ok(smallDb.aiResearchQuota.groq.day.tokens<=8000);
+  const analysis=await analyzeBook({book,pages:[page],coordinator:{ask:async task=>{
+    assert.ok(!task.input.includes('secret'));assert.ok(!task.input.includes('private'));
+    return {ok:true,value:task.validate(claims)};
+  }}});
+  assert.equal(analysis.value[0].status,'proposed');
+  assert.equal((await analyzeBook({book:{...book,themesCleared:true},pages:[page]})).status,'protected_themes');
+  assert.equal(validConfig({...config('cloudflare'),accountId:'a'.repeat(32),models:['openai/paid']}),false);
+  assert.equal(queryFor(targetFor(book),'isbn'),book.metadataIsbn);
+  assert.equal(queryFor(targetFor(book),'evil'), '');
+  const searchDb={},searchCalls=[];
+  const searchCfg=(id,maxUnitsPerCall)=>({...config(),id,maxUnitsPerCall});
+  const searcher=createSearchCoordinator({providers:[searchCfg('exa',2000),searchCfg('tavily',1)],commit:async f=>f(searchDb),now:()=>time,
+    fetchImpl:async(url,options)=>{
+      const body=JSON.parse(options.body);searchCalls.push({url,body});
+      if(url.includes('exa'))return new Response('{}',{status:429});
+      return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/book',content:'onbewezen tekst'}]}));
+    }});
+  const sr=await searcher.search(targetFor(book),'isbn');
+  assert.equal(sr.provider,'tavily');assert.equal(searchCalls[0].body.type,'lite');
+  assert.equal(searchCalls[1].body.auto_parameters,false);assert.equal(searchCalls[1].body.include_raw_content,false);
+  assert.equal(searchDb.aiResearchQuota.exa.unit,'microdollars');assert.equal(searchDb.aiResearchQuota.tavily.unit,'credits');
+  const emptyDb={},emptyCalls=[];
+  const emptySearch=createSearchCoordinator({providers:[searchCfg('exa',2000),searchCfg('tavily',1)],commit:async f=>f(emptyDb),now:()=>time,fetchImpl:async url=>{
+    emptyCalls.push(url);
+    if(url.includes('exa'))return new Response(JSON.stringify({costDollars:{total:0.001},results:[]}));
+    return new Response(JSON.stringify({usage:{credits:1},results:[{title:'Catalogus',url:'https://example.org/record?id=123',content:'ISBN '+book.metadataIsbn}]}));
+  }});
+  const fallback=await emptySearch.search(targetFor(book),'isbn');
+  assert.equal(fallback.provider,'tavily');assert.equal(emptyCalls.length,2);
+  assert.equal(fallback.pages[0].snippets[0],'ISBN '+book.metadataIsbn);
+  const fallbackFetched=[];
+  await discoverPages({pages:fallback.pages},targetFor(book),{fetchPage:async url=>{fallbackFetched.push(url);return url.endsWith('/robots.txt')?{status:404,body:''}:{status:404,body:''};},maxPages:1});
+  assert.ok(fallbackFetched.includes(fallback.pages[0].url));
+  const variantBook={...book,author:'Jeff Kinney'};
+  const variantPage={...page,author:'Kinney, Jeff'};
+  assert.equal(prepareEvidence(variantBook,[variantPage]).length,1);
+  assert.equal(prepareEvidence(variantBook,[{...variantPage,isbn:'9789048863228'}]).length,0);
+  assert.ok(listConcepts().length>150,'reuse existing catalogue and advisor vocabulary');
+  const broadCrime=conceptFor('criminaliteit en misdaad');
+  assert.ok(broadCrime);
+  assert.notEqual(broadCrime.id,conceptFor('georganiseerde misdaad').id);
+  assert.equal(matchesConcept(conceptFor('georganiseerde misdaad').id,broadCrime.id),true);
+  assert.equal(matchesConcept(broadCrime.id,conceptFor('georganiseerde misdaad').id),false);
+  assert.equal(matchesConcept(conceptFor('Paardensport').id,conceptFor('Sport').id),true);
+  assert.ok(conceptFor('fotografie'),'retain existing advisor interests');
+  const multilingual=normalizeSourceTerms({Subjects:['Horses','horse riding','Baking'],onderwerpen:['Paarden','Koken']});
+  assert.equal(multilingual.filter(x=>x.conceptId==='horses').length,1);
+  assert.notEqual(conceptFor('Bakken').id,conceptFor('Koken').id);
+  assert.equal(matchesConcept(conceptFor('Dieren').id,conceptFor('Paarden').id),false);
+  const reviewHtml='<html><h1>Boekverslag Nederlands Testboek door Testauteur</h1><article><p>De hoofdpersoon is een meisje dat dol is op paarden. Ze bezoekt een manege en leert daar paardrijden. Vriendschap speelt een grote rol.</p><h2>Reacties</h2><p>Onverwant commentaar</p></article></html>';
+  const review=parseResearchPage(reviewHtml,targetFor(book),'https://example.org/review');
+  assert.equal(review.sourceKind,'analysis');assert.equal(review.confidence,'title_author');assert.equal(review.isbn,'');
+  assert.ok(review.researchText.includes('manege'));assert.ok(!review.researchText.includes('Onverwant commentaar'));
+  assert.equal(parseResearchPage(reviewHtml.replace('door Testauteur','door Andere Auteur'),targetFor(book),'https://example.org/review'),null);
+  assert.equal(parseResearchPage(reviewHtml.replace('Testboek door','Testboek 2 door'),targetFor(book),'https://example.org/review'),null);
+  assert.equal(parseBookPage(reviewHtml,targetFor(book),'https://example.org/review'),null);
+  const wrongAuthor='<script type="application/ld+json">'+JSON.stringify({"@type":"Book",name:book.title,author:{name:'Andere Auteur'},isbn:book.metadataIsbn,description:'Dit boek heeft een beschrijving.'})+'</script>';
+  assert.ok(parseBookPage(wrongAuthor,targetFor(book),'https://example.org/wrong'));
+  assert.equal(parseResearchPage(wrongAuthor,targetFor(book),'https://example.org/wrong'),null);
+  assert.equal(prepareEvidence(book,[page,{...page,sourceUrl:'https://duplicate.example/book'}]).length,1);
+  const reviewEvidence=prepareEvidence(book,[review]);
+  const character=proposals(book,reviewEvidence,{claims:[{type:'character',label:'Een meisje dat van paarden houdt',relevance:'central',sourceId:'s1',quote:'een meisje dat dol is op paarden'}]});
+  assert.equal(character[0].scope,'work');assert.equal(character[0].sourceKind,'analysis');
+  assert.equal(character[0].conceptId,null);assert.ok(!JSON.stringify(character).includes('een meisje dat dol is op paarden'));
+  const fetched=[];
+  const target=targetFor(book);
+  const attemptBudget={remaining:1,visited:new Set(),robots:new Map()};
+  const badCandidates=[1,2,3].map(n=>({title:book.title,url:'https://example.org/bad'+n,description:book.author+' '+book.metadataIsbn}));
+  const badFetch=async url=>{
+    fetched.push(url);
+    return url.endsWith('/robots.txt')?{status:404,body:''}:{status:200,body:'<html>not a matching book</html>',finalUrl:url};
+  };
+  await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget});
+  await discoverPages({pages:badCandidates},target,{fetchPage:badFetch,maxPages:1,attemptBudget});
+  assert.equal(fetched.filter(x=>!x.endsWith('/robots.txt')).length,1,'failed pages consume the shared attempt budget');
+  assert.equal(attemptBudget.remaining,0);
+  const acrossQueries={remaining:2,visited:new Set(),robots:new Map()},repeated=[];
+  const failedPage=async url=>{repeated.push(url);return url.endsWith('/robots.txt')?{status:404,body:''}:{status:404,body:''};};
+  await discoverPages({pages:badCandidates.slice(0,1)},target,{fetchPage:failedPage,maxPages:1,attemptBudget:acrossQueries});
+  await discoverPages({pages:badCandidates.slice(0,2)},target,{fetchPage:failedPage,maxPages:1,attemptBudget:acrossQueries});
+  assert.equal(repeated.filter(x=>x===badCandidates[0].url).length,1);
+  assert.equal(repeated.filter(x=>x.endsWith('/robots.txt')).length,1);
+  assert.equal(acrossQueries.remaining,0);
+  const intents=[];
+  const outcome=await researchBook({book,maxQueries:2,searcher:{search:async(target,intent)=>{
+    intents.push(intent);return {ok:true,provider:'mock',pages:[{url:'https://example.org/'+intent,title:book.title,description:'verzonnen informatie'}]};
+  }},readPages:async(input,target)=>[{...page,sourceUrl:input.pages[0].url}],
+    coordinator:{ask:async task=>{
+      assert.ok(!task.input.includes('verzonnen informatie'));
+      if(task.input.includes('"available"'))return {ok:true,value:task.validate({intent:'characters'})};
+      return {ok:true,value:task.validate(claims),provider:'mock'};
+    }}});
+  assert.deepEqual(intents,['isbn','characters']);assert.equal(outcome.ok,true);
+  assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,1);
+  assert.ok(!JSON.stringify(outcome).includes('verzonnen informatie'));
+  console.log('book AI coordinator and knowledge tests passed');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

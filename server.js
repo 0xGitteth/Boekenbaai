@@ -20,6 +20,9 @@ const { createBraveWorker } = require('./book-brave-worker');
 const {createEnrichmentSources}=require('./book-enrichment-sources');
 const {createSourceGate}=require('./book-enrichment-source-gate');
 const {createCollectionWorker}=require('./book-enrichment-collection-worker');
+const {createResearchService}=require('./book-ai-research-service');
+const {retainedCoverUrls}=require('./book-ai-cover-selection');
+const {researchTopicProjection,researchTopicMatches}=require('./book-research-knowledge');
 const {startRun,cancelRun,pauseRun,resumeRun,runStatus,applyRun}=require('./book-enrichment-collection');
 const {report:enrichmentReport,details:enrichmentDetails}=require('./book-enrichment-report');
 const {comparison,compareEdition,applyComparison}=require('./book-enrichment-comparison');
@@ -198,6 +201,15 @@ const collectionWorker=createCollectionWorker({
     return outcome;
   },
 });
+const aiResearchService=createResearchService({
+  loadDb:()=>loadDb(),paused:collectionPaused,saveCoverBuffer:coverAssets.saveBuffer,hasCoverAsset:coverAssets.hasAsset,readCoverBuffer:coverAssets.readBuffer,isbnSources:enrichmentSources,isbnGate:enrichmentSourceGate,
+  commit:async apply=>{
+    let outcome;
+    await mutateJsonLockedAsync({lockPath:DATA_PATH,filePath:DATA_PATH,waitMs:5000,
+      read:()=>loadDb(),mutate:db=>{outcome=apply(db);return db;}});
+    return outcome;
+  }
+});
 const braveWorker = createBraveWorker({
   apiKey: process.env.BOEKENBAAI_BRAVE_API_KEY || '',
   loadDb: () => loadDb(),
@@ -341,7 +353,7 @@ function runCoverGarbageCollection() {
     const result = coverAssets.cleanupUnreferenced(() => {
       const persisted = readJsonSnapshot(DATA_PATH);
       if (!Array.isArray(persisted.books)) throw Error('cover_references_invalid');
-      return persisted.books.map(book => book?.localCoverUrl).filter(Boolean);
+      return [...persisted.books.map(book => book?.localCoverUrl).filter(Boolean),...retainedCoverUrls(persisted)];
     });
     if (result.removed) console.info(`Ongebruikte boekomslagen opgeruimd: ${result.removed}`);
   } catch (error) {
@@ -4598,6 +4610,7 @@ async function handleApi(req, res, requestUrl) {
           ||ownBookIds.has(book.id))
         .map(book=>({
           ...withBorrowCount(catalogProjection(book,loanOwners),borrowCounts),
+          researchTopics:researchTopicProjection(db,book),
           reservationHeld:Boolean(reservationQueue.holdFor(db,book.id)),
           reservationMine:user?.role==='student'
             &&reservationQueue.readyFor(db,book,user.id),
@@ -4623,6 +4636,8 @@ async function handleApi(req, res, requestUrl) {
           );
         });
       }
+      const topic=requestUrl.searchParams.get('topic');
+      if(topic)books=books.filter(book=>researchTopicMatches(book.researchTopics,topic));
       return sendJson(res, 200, books.map((book) => sanitizeBookForResponse(book)));
     }
 
@@ -4681,7 +4696,7 @@ async function handleApi(req, res, requestUrl) {
       if(user?.role!=='admin'&&isHidden(book)&&!isOwnLoan)
         return sendJson(res,404,{message:'Boek niet gevonden'});
       const payload = withBorrowCount(catalogProjection(book,studentLoanIds(db)), borrowCounts);
-      return sendJson(res, 200, sanitizeBookForResponse(payload));
+      return sendJson(res, 200, sanitizeBookForResponse({...payload,researchTopics:researchTopicProjection(db,book)}));
     }
 
     const bookImportInfoMatch = requestUrl.pathname.match(/^\/api\/books\/([\w-]+)\/import-info$/);
@@ -5621,6 +5636,44 @@ async function handleApi(req, res, requestUrl) {
 
     // Persistent Brave plan and approval, admin-only and budget checked at
     // the exact database commit boundary. No API request occurs on approval.
+    const aiResearchRoot='/api/admin/book-enrichment/ai';
+    if(requestUrl.pathname===aiResearchRoot&&req.method==='GET'){
+      if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
+      return sendJson(res,200,aiResearchService.status());
+    }
+    if([aiResearchRoot+'/start',aiResearchRoot+'/resume',aiResearchRoot+'/approve',aiResearchRoot+'/cover/rollback',aiResearchRoot+'/batch/preview',aiResearchRoot+'/batch/start',aiResearchRoot+'/batch/control'].includes(requestUrl.pathname)&&req.method==='POST'){
+      if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
+      if(!authSecurityForPin.isSameOriginMutation(req,
+        authSecurityForPin.getExpectedOrigin(req,process.env.BOEKENBAAI_PUBLIC_URL||'')))
+        return sendJson(res,403,{message:'Ongeldige aanvraagherkomst.'});
+      const body=await parseBody(req,10000);
+      const result=requestUrl.pathname===aiResearchRoot+'/batch/preview'?aiResearchService.previewBatch(body,user.id)
+        :requestUrl.pathname===aiResearchRoot+'/batch/start'?await aiResearchService.startBatch(body,user.id)
+        :requestUrl.pathname===aiResearchRoot+'/batch/control'?await aiResearchService.controlBatch(body,user.id)
+        :requestUrl.pathname===aiResearchRoot+'/cover/rollback'?await aiResearchService.rollbackCover(body,user.id)
+        :requestUrl.pathname===aiResearchRoot+'/start'?await aiResearchService.start(body,user.id)
+        :requestUrl.pathname.endsWith('/resume')?await aiResearchService.resume(body,user.id)
+        :await aiResearchService.approveClaims(body,user.id);
+      const response=result.ok?result:{...result,error:result.status,message:({
+        not_configured:'Gratis AI- en zoekdiensten zijn nog niet ingesteld.',
+        stale_book:'Het boek is gewijzigd. Vernieuw het overzicht.',
+        stale_review:'De gegevens zijn gewijzigd. Vernieuw de voorstellen.',
+        stale_cover:'De omslag of boekgegevens zijn gewijzigd. Vernieuw het overzicht.',
+        cover_asset_missing:'Het oorspronkelijke omslagbestand is niet meer beschikbaar. Er is niets gewijzigd.',
+        invalid_benchmark_model:'Dit AI-model is niet ingesteld voor gratis verwerking.',
+        no_benchmark_evidence:'Voor dit boek zijn nog geen bruikbare gecontroleerde ISBN-bronnen opgeslagen. Kies een ander boek of voer eerst regulier onderzoek uit.',
+        stale_job:'Het onderzoek is gewijzigd. Vernieuw het overzicht.',
+        stale_plan:'De collectiekeuze of voortgang is gewijzigd. Vernieuw het overzicht en bereken opnieuw.',
+        no_books:'Er zijn geen nieuwe geschikte titels voor deze reeks.',
+        review_limit:'De wachtrij bevat te veel onbeoordeelde voorstellen. Handel bestaande voorstellen af voordat je meer onderzoek start.',
+        job_limit:'Binnen de oorspronkelijke toestemming is geen bruikbaar resterend onderzoeksbudget.',
+        busy:'Er loopt al een AI-onderzoek.',
+        paused:'De werkzaamheden zijn tijdelijk gepauzeerd.',
+        forbidden:'Alleen voor actieve beheerders.',
+        invalid_request:'Controleer de gekozen boekgegevens en limieten.'
+      })[result.status]||'De onderzoeksactie is niet mogelijk.'};
+      return sendJson(res,result.ok?200:result.status==='forbidden'?403:409,response);
+    }
     const reportRoot='/api/admin/book-enrichment/report';
     if(requestUrl.pathname===reportRoot&&req.method==='GET'){
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
@@ -10289,6 +10342,8 @@ server.listen(PORT, () => {
     resumeMetadata.unref?.();
     const resumeCollection = setTimeout(() => collectionWorker.schedule(), 14000);
     resumeCollection.unref?.();
+    const resumeAIResearch=setTimeout(()=>aiResearchService.schedule(),20000);
+    resumeAIResearch.unref?.();
     const resumeBrave = setTimeout(() => braveWorker.schedule(500), 18000);
     resumeBrave.unref?.();
     // Recheck durable leases after a crash or a parallel instance exits.
@@ -10310,6 +10365,7 @@ function gracefulShutdown(signal) {
   freeMetadataWorker.stop();
   braveWorker.stop();
   collectionWorker.stop();
+  aiResearchService.stop();
   console.log(`Ontvangen signaal ${signal}, server wordt afgesloten...`);
   // Stop starting new recipients; finish an in-flight bridge request before
   // exiting. Outbound fetch is not covered by server.close().

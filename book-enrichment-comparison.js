@@ -1,6 +1,6 @@
 'use strict';
 const {createHash}=require('node:crypto');
-const {isbnOf,workKey,usableFor}=require('./book-free-metadata');
+const {isbnOf,workKey,usableFor,researchEditionEvidence,researchEditionDisagreement}=require('./book-free-metadata');
 const {getCheck,proposedChanges,keyOf}=require('./book-enrichment-trial');
 const {SOURCE_ORDER,sourceRank}=require('./book-enrichment-sources');
 const {normalizeLanguage}=require('./isbn-lookup-core-impl');
@@ -21,6 +21,7 @@ function comparison(db,book,failedCovers=new Set(),sources=SOURCE_ORDER){
   const candidates=new Map();
   for(const {source,check} of verified){
     for(const change of proposedChanges(book,check,failedCovers,source)){
+      if(researchEditionDisagreement(db,book,change.field,change.after))continue;
       if(!candidates.has(change.field))candidates.set(change.field,[]);
       candidates.get(change.field).push({...change,after:fieldValue(change.field,change.after)});
     }
@@ -90,7 +91,12 @@ function comparison(db,book,failedCovers=new Set(),sources=SOURCE_ORDER){
     const values=verified.filter(({check})=>isPresent(check.metadata[field]))
       .map(({source,check})=>({source,value:fieldValue(field,check.metadata[field])}));
     if(isPresent(book[field]))values.unshift({source:'catalogue',value:fieldValue(field,book[field])});
-    if(new Set(values.map(v=>keyText(v.value))).size>1)conflicts.push({field,values});
+    const research=researchEditionEvidence(db,book,field);
+    for(const observed of research?.values||[]){
+      const value=fieldValue(field,observed.value);
+      if(isPresent(value)&&!values.some(v=>keyText(v.value)===keyText(value)))values.push({source:'ai_research',value});
+    }
+    if(research?.conflict===true||new Set(values.map(v=>keyText(v.value))).size>1)conflicts.push({field,values});
   }
   const statuses=checks.map(({source,check})=>({source,status:check?.status||'not_checked',
     checkedAt:check?.checkedAt||null,lastError:check?.lastError||null,lastAttemptAt:check?.lastAttemptAt||null,

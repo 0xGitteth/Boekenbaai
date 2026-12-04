@@ -1,0 +1,74 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
+const code=fs.readFileSync(path.join(__dirname,'../public/admin-book-import-review.js'),'utf8');
+const start=code.indexOf('  function mountAIResearchTrial(parent)'),end=code.indexOf('  function init() {',start);
+assert.ok(start>=0&&end>start);
+class Node{
+  constructor(tag,cls='',text=''){this.tag=tag;this.className=cls;this.textContent=String(text);this.children=[];this.handlers={};this.value='';this.checked=false;this.disabled=false;this.open=false;this.isConnected=true;}
+  append(...nodes){this.children.push(...nodes);}
+  replaceChildren(...nodes){this.children=nodes;if(this.tag==='select')this.value='';}
+  setAttribute(k,v){this[k]=v;}
+  addEventListener(k,f){(this.handlers[k]||=[]).push(f);}
+  async fire(k){for(const f of this.handlers[k]||[])await f();}
+}
+const all=(n)=>[n,...n.children.flatMap(all)];
+async function main(){
+  const calls=[],root=new Node('root');
+  const book={id:'book',title:'Testboek',author:'Auteur',isbn:'9789048846757',revision:'rev'};
+  const job={id:'job',title:book.title,author:book.author,state:'review',limits:{maxSearchRequests:4,maxAiRequests:4},used:{search:2,ai:1},
+    reviewRevision:'review',approvedIds:[],result:{sourceCount:1,claims:[{id:'claim',type:'subject',label:'Paarden',scope:'work',sourceUrl:'https://example.org/book'}]}};
+  let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],benchmarkModels:[{provider:'groq',model:'test'}],books:[book],jobs:[job]};
+  const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
+  const make=(tag,cls='',text='')=>new Node(tag,cls,text);
+  const button=(label,cls)=>{const n=make('button',cls,label);n.type='button';return n;};
+  const factory=new Function('make','button','request','document','window','setTimeout','clearTimeout',code.slice(start,end)+'\nreturn mountAIResearchTrial;');
+  const mount=factory(make,button,request,{createTextNode:t=>new Node('#text','',t)},{confirm:()=>true},()=>0,()=>{});
+  const ui=mount(root);
+  assert.equal(calls.length,0);
+  await ui.refresh();
+  assert.equal(calls[0].url,'/api/admin/book-enrichment/ai');
+  const select=all(root).find(n=>n.tag==='select');select.value=book.id;await select.fire('change');
+  const go=all(root).find(n=>n.textContent==='AI-proef starten');assert.equal(go.disabled,false);
+  await go.fire('click');
+  const posted=calls.find(c=>c.url.endsWith('/start'));
+  assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:3,maxSearchRequests:4,maxAiRequests:4,maxPages:6,maxCoverCandidates:3,maxIsbnLookups:4}});
+  const modelSelect=all(root).find(n=>n['aria-label']==='AI-model voor benchmark');
+  modelSelect.value=JSON.stringify(['groq','test']);await modelSelect.fire('change');
+  const benchStart=all(root).find(n=>n.textContent==='Modelbenchmark starten');assert.equal(benchStart.disabled,false);
+  await benchStart.fire('click');
+  assert.deepEqual(calls.find(c=>c.body?.benchmark).body,{confirm:true,bookId:'book',revision:'rev',benchmark:{provider:'groq',model:'test'}});
+  const check=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
+  const approve=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
+  assert.equal(approve.disabled,true);check.checked=true;await check.fire('change');assert.equal(approve.disabled,false);
+  await ui.refresh();
+  const refreshedCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
+  const refreshedApprove=all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan');
+  assert.equal(refreshedCheck.checked,true);assert.equal(refreshedApprove.disabled,false);
+  await refreshedApprove.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/approve')).body,{confirm:true,jobId:'job',revision:'review',claimIds:['claim']});
+  assert.equal(all(root).find(n=>n.tag==='a').href,'https://example.org/book');
+  info={...info,jobs:[{...job,state:'paused',canResume:true,resumeRevision:'resume-revision'}]};
+  await ui.refresh();
+  const resume=all(root).find(n=>n.textContent==='Onderzoek hervatten binnen resterende limieten');
+  assert.ok(resume);assert.equal(resume.disabled,false);
+  await resume.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/resume')).body,{confirm:true,jobId:'job',revision:'resume-revision'});
+  const batchPreview=all(root).find(n=>n.textContent==='Collectieproef berekenen');
+  await batchPreview.fire('click');
+  const batchGo=all(root).find(n=>n.textContent==='Collectieproef bevestigen');assert.ok(batchGo);
+  await batchGo.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/batch/start')).body,{confirm:true,maxBooks:5,limits:posted.body.limits,revision:'batch-plan'});
+  info={...info,batch:{id:'batch',state:'paused',revision:'batch-revision',counts:{queued:1},totals:posted.body.limits,used:{}}};
+  await ui.refresh();
+  const resumeBatch=all(root).find(n=>n.textContent==='Resterende titels hervatten');assert.ok(resumeBatch);
+  await resumeBatch.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/batch/control')).body,{confirm:true,batchId:'batch',revision:'batch-revision',action:'resume'});
+  info={...info,enabled:false,coverUndo:[{auditId:'audit',title:book.title,author:book.author,isbn:book.isbn,revision:'cover-rev',improved:true,canRestore:true}]};
+  await ui.refresh();assert.equal(go.disabled,true);
+  const restore=all(root).find(n=>n.textContent==='Vorige omslag herstellen');assert.ok(restore);assert.equal(restore.disabled,false);
+  await restore.fire('click');
+  assert.deepEqual(calls.find(c=>c.url.endsWith('/cover/rollback')).body,{confirm:true,auditId:'audit',revision:'cover-rev'});
+  console.log('book AI research UI tests passed');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

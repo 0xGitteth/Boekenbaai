@@ -1,5 +1,5 @@
 'use strict';
-const {workKey,isbnOf}=require('./book-free-metadata');
+const {workKey,isbnOf,researchEditionDisagreement}=require('./book-free-metadata');
 const {isValidIsbn,toIsbn13}=require('./isbn-lookup-core-impl');
 const {comparison}=require('./book-enrichment-comparison');
 const {narrativeDescription}=require('./book-brave-description');
@@ -62,15 +62,15 @@ function updateFromPages(db,claim,pages,{imageUrl='',failedCovers=new Set(),bloc
           addProvenance(book,'enrichmentDescriptions','verified_book_page');remember('enrichmentDescriptions',page);added++;
         }
       }
-      if(exactEdition&&!disagreement('publisher')&&!conflicts.has('publisher')&&!userEdited(book,'publisher')&&!book.publisher&&page.publisher){
+      if(exactEdition&&!researchEditionDisagreement(db,book,'publisher',page.publisher)&&!disagreement('publisher')&&!conflicts.has('publisher')&&!userEdited(book,'publisher')&&!book.publisher&&page.publisher){
         book.publisher=page.publisher;addProvenance(book,'publisher','verified_book_page');remember('publisher',page);added++;
       }
-      if(exactEdition&&!disagreement('pageCount')&&!conflicts.has('pageCount')&&!userEdited(book,'pageCount')&&!book.pageCount&&page.pageCount){
+      if(exactEdition&&!researchEditionDisagreement(db,book,'pageCount',page.pageCount)&&!disagreement('pageCount')&&!conflicts.has('pageCount')&&!userEdited(book,'pageCount')&&!book.pageCount&&page.pageCount){
         book.pageCount=page.pageCount;addProvenance(book,'pageCount','verified_book_page');remember('pageCount',page);added++;
       }
       for(const field of ['publishedYear','language']){
         const value=field==='language'?normalizeLanguage(page.language||''):page.publishedYear;
-        if(exactEdition&&value&&!disagreement(field)&&!conflicts.has(field)&&!userEdited(book,field)&&!book[field]){
+        if(exactEdition&&value&&!researchEditionDisagreement(db,book,field,value)&&!disagreement(field)&&!conflicts.has(field)&&!userEdited(book,field)&&!book[field]){
           book[field]=value;addProvenance(book,field,'verified_book_page');remember(field,page);added++;
         }
       }
