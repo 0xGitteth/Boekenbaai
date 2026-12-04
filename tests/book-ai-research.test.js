@@ -89,12 +89,18 @@ async function main(){
   assert.equal(compact.length,2);
   assert.ok(compact[0].text.includes('Paarden')&&compact[1].text.includes('Vriendschap'));
   assert.ok(compact.every(e=>e.hash===require('node:crypto').createHash('sha256').update(e.text).digest('hex')));
+  const validationCounts={};
+  proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'missing'},{...claims.claims[0],quote:'niet aanwezig'}]},validationCounts);
+  assert.deepEqual(validationCounts,{unknownSource:1,quoteMismatch:1});
   const smallDb={},smallCalls=[];
   const smallCfg={...c,models:['openai/gpt-oss-20b'],limits:{...c.limits,tokensPerMinute:8000}};
   const smallCoordinator=createCoordinator({providers:[smallCfg],commit:async fn=>fn(smallDb),now:()=>time,
     fetchImpl:async(_url,options)=>{
       const payload=JSON.parse(options.body);smallCalls.push(payload);
-      assert.deepEqual(payload.response_format,{type:'json_object'});
+      assert.equal(payload.response_format.type,'json_schema');
+      const spec=payload.response_format.json_schema;
+      assert.equal(spec.strict,true);
+      assert.deepEqual(spec.schema.properties.claims.items.properties.sourceId.enum,JSON.parse(payload.messages[1].content).sources.map(s=>s.id));
       assert.equal(payload.reasoning_effort,'low');
       assert.ok(Buffer.byteLength(payload.messages[1].content,'utf8')<=3800);
       assert.equal(JSON.parse(payload.messages[1].content).sources.length,2);
