@@ -320,12 +320,16 @@ function parseResearchPage(html,target,url){
     const heading=html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i);
     const headingText=heading?visibleText(heading[1],350):'';
     const advertised=cleaned(asOne(structured.name||structured.headline)||meta['og:title']||headingText,350);
-    const strip=value=>normalize(value).replace(/^lezen is te gek\s+/,'').replace(/\s+\d{1,2}\s*(?:jaar)?$/,'');
-    // A numeric suffix may be a volume number; require the explicit age
-    // marker in the displayed title rather than allowing bare digits.
-    const decorated=value=>/^lezen is te gek\b/i.test(normalize(value))||/\b\d{1,2}\s*\+|\b\d{1,2}\s*jaar\b/i.test(value);
-    const ageSafe=value=>!/\s\d{1,2}$/.test(value.trim())||/\b\d{1,2}\s*jaar\b/i.test(value);
-    if(advertised&&decorated(advertised)&&ageSafe(advertised)&&strip(advertised)===title){
+    const series=[asOne(structured.isPartOf),asOne(structured.series),meta['book:series'],'Lezen is te gek']
+      .map(normalize).filter(s=>s.length>=5&&s!==title);
+    const strip=value=>{
+      // Strip only explicit age markers, never a bare volume number.
+      let normalized=normalize(String(value).replace(/\s+\d{1,2}\s*(?:\+|jaar)\s*$/i,''));
+      const prefix=series.find(s=>normalized.startsWith(s+' '));
+      if(prefix)normalized=normalized.slice(prefix.length+1);
+      return normalized;
+    };
+    if(advertised&&strip(advertised)===title&&normalize(advertised)!==title){
       const candidate=parseBookPage(html,{...target,title:advertised},location.href);
       const nearby=heading?visibleText(html.slice(heading.index+heading[0].length,heading.index+heading[0].length+1200),450):'';
       const matchingAuthor=candidate?.author?equivalentAuthorName(candidate.author,target.author)

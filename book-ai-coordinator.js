@@ -92,9 +92,13 @@ function block(db,c){
   const entry=db.aiResearchQuota?.[c.id];
   if(entry&&entry.account===c.quotaAccount)entry.blocked=true;
 }
+function publicLimits(c){
+  const keys=['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth'];
+  return Object.fromEntries(keys.filter(k=>cap(c?.limits?.[k],1000000000)).map(k=>[k,c.limits[k]]));
+}
 function publicStatus(db,c){
   const x=db.aiResearchQuota?.[c.id];
-  return {provider:c.id,unit:x?.unit||'tokens',limits:{...c.limits},enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
+  return {provider:c.id,unit:x?.unit||'tokens',limits:publicLimits(c),enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
 }
 async function boundedJson(response,max=1000000){
   if(!response.body||typeof response.body.getReader!=='function')throw Error('invalid_response');
@@ -205,4 +209,4 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   }
   return {ask};
 }
-module.exports={validConfig,reserve,reserveBudget,block,publicStatus,createCoordinator,boundedJson};
+module.exports={validConfig,reserve,reserveBudget,block,publicStatus,publicLimits,createCoordinator,boundedJson};

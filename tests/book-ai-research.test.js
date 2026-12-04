@@ -213,6 +213,21 @@ async function main(){
   assert.equal(rejected.status,'analysis_unavailable');
   assert.equal(rejected.sourceCount,1);
   assert.deepEqual(rejected.analysisMetrics,metrics);
+  const fragmentResult=await researchBook({book,maxQueries:1,maxPages:1,
+    searcher:{search:async()=>({ok:true,provider:'tavily',pages:[
+      {title:book.title,url:'https://example.org/fragment',snippets:['Testauteur schrijft in Testboek over paarden. De kinderen gaan naar een manege en leren daar samen rijden.']},
+      {title:'Andere boeken',url:'https://example.org/other',snippets:['Testboek staat ergens in een lijst maar deze tekst vertelt een heel ander verhaal.','Testauteur schrijft over een ander boek.']}
+    ]})},readPages:async()=>[],
+    onCheckpoint:async x=>{assert.ok(!JSON.stringify(x).includes('manege'));return true;},
+    coordinator:{ask:async task=>{
+      const sources=JSON.parse(task.input).sources;
+      assert.equal(sources.length,1);assert.equal(sources[0].sourceKind,'search_fragment');
+      return {ok:true,value:task.validate({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+    }}});
+  assert.equal(fragmentResult.fragmentSourceCount,1);
+  assert.equal(fragmentResult.claims[0].scope,'work');
+  assert.equal(fragmentResult.claims[0].sourceKind,'search_fragment');
+  assert.ok(!JSON.stringify(fragmentResult).includes('manege'));
   console.log('book AI coordinator and knowledge tests passed');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

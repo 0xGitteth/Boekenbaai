@@ -1,7 +1,7 @@
 'use strict';
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
-const {discoverPages,parseResearchPage,candidateMayMatch}=require('./book-brave-fetch');
+const {discoverPages,parseResearchPage,candidateMayMatch,normalize,sameWorkTitle}=require('./book-brave-fetch');
 const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'beschrijving samenvatting uitgever',
@@ -35,11 +35,35 @@ function candidateRows(payload,provider){
     url.hash='';
     if(seen.has(url.href))continue;
     seen.add(url.href);
-    const fragments=provider==='tavily'?[item.content]:Array.isArray(item.highlights)?item.highlights:[];
+    const fragments=provider==='tavily'&&typeof item.content==='string'?item.content.split(/\[\s*\.{3}\s*\]/):Array.isArray(item.highlights)?item.highlights:[];
     const snippets=fragments.filter(x=>typeof x==='string').slice(0,6).map(x=>x.slice(0,1000));
     pages.push({title:item.title.slice(0,350),url:url.href,snippets});
   }
   return pages;
+}
+// Public search excerpts are a lower-confidence, work-level source, never
+// an edition check. A fragment must identify the work within the same
+// chunk or a matching result heading plus the full author in that chunk.
+// Keep the text in this run only; it must not enter page/edition checkpoints.
+function fragmentPage(target,candidate,provider){
+  if(provider!=='tavily'||!target||!candidate)return null;
+  const url=sourceReference(candidate.url);
+  const title=normalize(target.title),author=normalize(target.author);
+  if(!url||title.length<5||!author||!Array.isArray(candidate.snippets))return null;
+  const exactHeading=sameWorkTitle(target.title,candidate.title,target.author);
+  const has=(text,value)=>(' '+text+' ').includes(' '+value+' ');
+  const relevant=candidate.snippets.slice(0,3).filter(raw=>{
+    if(typeof raw!=='string'||raw.trim().length<80)return false;
+    const text=normalize(raw);
+    if(!has(text,author))return false;
+    if(exactHeading)return true;
+    // Search result lists need stronger, local identity than a title
+    // substring. Do not join disjoint chunks to manufacture identity.
+    return title.length>=12&&title.includes(' ')&&(has(text,author+' '+title)||has(text,title+' '+author)||has(text,title+' door '+author)||has(text,title+' van '+author));
+  });
+  const researchText=relevant.map(raw=>raw.trim().slice(0,650)).join('\n').slice(0,1500);
+  return researchText?{title:target.title,author:target.author,isbn:'',confidence:'title_author',
+    sourceUrl:url,sourceKind:'search_fragment',searchProvider:'tavily',researchText}:null;
 }
 function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=15000,reserveGate=(_db,run)=>run()}={}){
   if(typeof commit!=='function')throw Error('durable_commit_required');
@@ -129,7 +153,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x))),attempts=[];
   const priorCompleted=resumeFrom?.completedSearches||0;
   const cached=Array.isArray(cachedSources)?cachedSources.slice(0,6):[];
+  const fragments=new Map();
   const allSources=()=>[...pages,...cached];
+  const analysisSources=()=>[...allSources(),...[...fragments.values()].filter(p=>!urls.has(p.sourceUrl))];
   const keep=p=>{
     if(!p||typeof p.sourceUrl!=='string'||urls.has(p.sourceUrl)||pages.length>=maxPages)return;
     // The guarded parser is responsible for matching the identity. Initial
@@ -188,6 +214,11 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     const result=await searcher.search(target,intent);
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');break;}
     const candidates=result.pages.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
+    for(const candidate of candidates){
+      if(fragments.size>=4)break;
+      const fragment=fragmentPage(target,candidate,result.provider);
+      if(fragment&&!fragments.has(fragment.sourceUrl))fragments.set(fragment.sourceUrl,fragment);
+    }
     // Keep only bounded, unverified candidate references before attempting
     // pages. This lets a paused final search resume without another search
     // charge. Snippets and result text are never checkpointed.
@@ -203,14 +234,14 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});
     await checkpoint('search_finished');
   }
-  // Search snippets never reach the AI evidence corpus or a durable result.
-  // Source-page text stays in memory; return proposals with source refs only.
+  // Relevant public excerpts may inform explicitly marked review proposals;
+  // no excerpt text enters the durable checkpoint or edition/cover evidence.
   await checkpoint('analysis_ready');
   if(halted())return {ok:false,status:'paused',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const evidence=prepareAnalysisEvidence(book,allSources(),maxInputBytes);
+  const evidence=prepareAnalysisEvidence(book,analysisSources(),maxInputBytes);
   if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const analysis=await analyzeBook({book,pages:allSources(),coordinator,maxInputBytes});
-  const analysisDetails={sourceCount:evidence.length,analysisMetrics:analysis.metrics||[]};
+  const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes});
+  const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,analysisMetrics:analysis.metrics||[]};
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
   return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims:analysis.value,
     analysisProvider:analysis.provider||null,...analysisDetails};
