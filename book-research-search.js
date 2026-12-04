@@ -224,10 +224,17 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     // charge. Snippets and result text are never checkpointed.
     for(const candidate of candidates){const ref=sourceReference(candidate.url);if(ref&&pending.size<8)pending.add(ref);}
     await checkpoint('sources_pending');
-    let found=[];
+    let found=[],pageError=false;
     if(!halted()){
-      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length),parsePage:parseResearchPage,attemptBudget,onDiagnostic:diagnostic});}
-      catch{attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
+      // Reserve a share of the remaining attempted-page allowance for each
+      // still possible search direction. A failed candidate or redirect must
+      // not consume all page attempts before the next search can run.
+      const share=Math.min(attemptBudget.remaining,Math.ceil(attemptBudget.remaining/Math.max(1,maxQueries-used.size+1)));
+      const queryBudget={...attemptBudget,remaining:share};
+      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic});}
+      catch{pageError=true;}
+      finally{attemptBudget.remaining-=share-queryBudget.remaining;}
+      if(pageError){attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
     }
     for(const p of found)keep(p);
     for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);

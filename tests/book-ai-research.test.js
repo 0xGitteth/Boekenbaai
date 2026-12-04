@@ -228,6 +228,19 @@ async function main(){
   assert.equal(fragmentResult.claims[0].scope,'work');
   assert.equal(fragmentResult.claims[0].sourceKind,'search_fragment');
   assert.ok(!JSON.stringify(fragmentResult).includes('manege'));
+  const visitedQueries=[],shares=[],attemptedPages=[];
+  const allocation=await researchBook({book,maxQueries:2,maxPages:4,cachedSources:[page],
+    searcher:{search:async(_target,intent)=>{visitedQueries.push(intent);return {ok:true,provider:'tavily',pages:[1,2,3,4].map(n=>({title:book.title,url:'https://example.org/'+intent+'/'+n,snippets:[]}))};}},
+    readPages:async(input,target,options)=>{
+      shares.push(options.attemptBudget.remaining);
+      return discoverPages(input,target,{...options,fetchPage:async url=>{
+        if(url.endsWith('/robots.txt'))return {status:404,body:''};
+        attemptedPages.push(url);return {status:404,body:''};
+      }});
+    },coordinator:{ask:async task=>task.purpose==='plan'?{ok:false}:{ok:true,value:task.validate(claims)}}});
+  assert.equal(visitedQueries.length,2);assert.deepEqual(shares,[2,2]);assert.equal(attemptedPages.length,4);
+  assert.equal(allocation.sourceDiagnostics.filter(d=>d.stage==='page').length,4);
+  assert.equal(allocation.sourceCount,1);
   console.log('book AI coordinator and knowledge tests passed');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

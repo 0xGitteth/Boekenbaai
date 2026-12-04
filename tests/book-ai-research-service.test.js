@@ -45,6 +45,16 @@ async function main(){
   assert.equal(job.state,'review');assert.equal(job.result.claims.length,1);
   assert.ok(!JSON.stringify(status).includes('mock-ai'));assert.ok(!JSON.stringify(status).includes('private-learner'));
   assert.ok(!JSON.stringify(db.aiBookResearch).includes('Het verhaal gaat over'));
+  // Search-fragment proposals require explicit independent confirmation.
+  const fragDb=structuredClone(db),fragJob=fragDb.aiBookResearch.jobs[0];
+  fragJob.result.claims[0].sourceKind='search_fragment';
+  const fragService=createResearchService({settings,loadDb:()=>fragDb,commit:async fn=>fn(fragDb),now:()=>now,autoSchedule:false});
+  const fragView=fragService.status().jobs[0];
+  const fragApproval={jobId:fragView.id,revision:fragView.reviewRevision,claimIds:[fragView.result.claims[0].id],confirm:true};
+  assert.equal((await fragService.approveClaims(fragApproval,actor)).status,'fragment_confirmation_required');
+  assert.equal(approvedKnowledge(fragDb,fragDb.books[0]).length,0);
+  assert.equal((await fragService.approveClaims({...fragApproval,confirmFragments:true},actor)).ok,true);
+  assert.equal(approvedKnowledge(fragDb,fragDb.books[0])[0].sourceKind,'search_fragment');
   assert.equal((await service.approveClaims({jobId:job.id,revision:'bad',claimIds:[job.result.claims[0].id],confirm:true},actor)).status,'stale_review');
   assert.equal((await service.approveClaims({jobId:job.id,revision:job.reviewRevision,claimIds:[job.result.claims[0].id],confirm:true},actor)).ok,true);
   assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
