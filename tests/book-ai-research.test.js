@@ -89,10 +89,12 @@ async function main(){
   assert.ok(compact[0].text.includes('Paarden')&&compact[1].text.includes('Vriendschap'));
   assert.ok(compact.every(e=>e.hash===require('node:crypto').createHash('sha256').update(e.text).digest('hex')));
   const smallDb={},smallCalls=[];
-  const smallCfg={...c,limits:{...c.limits,tokensPerMinute:8000}};
+  const smallCfg={...c,models:['openai/gpt-oss-20b'],limits:{...c.limits,tokensPerMinute:8000}};
   const smallCoordinator=createCoordinator({providers:[smallCfg],commit:async fn=>fn(smallDb),now:()=>time,
     fetchImpl:async(_url,options)=>{
       const payload=JSON.parse(options.body);smallCalls.push(payload);
+      assert.deepEqual(payload.response_format,{type:'json_object'});
+      assert.equal(payload.reasoning_effort,'low');
       assert.ok(Buffer.byteLength(payload.messages[1].content,'utf8')<=3800);
       assert.equal(JSON.parse(payload.messages[1].content).sources.length,2);
       return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify(claims)}}]}));
@@ -194,6 +196,13 @@ async function main(){
   assert.deepEqual(intents,['isbn','characters']);assert.equal(outcome.ok,true);
   assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,1);
   assert.ok(!JSON.stringify(outcome).includes('verzonnen informatie'));
+  const metrics=[{provider:'groq',status:'invalid_schema',reportedTokens:200}];
+  const rejected=await researchBook({book,maxQueries:1,initialPages:[page],
+    searcher:{search:async()=>({ok:true,pages:[],attempts:[]})},
+    coordinator:{ask:async()=>({ok:false,metrics})}});
+  assert.equal(rejected.status,'analysis_unavailable');
+  assert.equal(rejected.sourceCount,1);
+  assert.deepEqual(rejected.analysisMetrics,metrics);
   console.log('book AI coordinator and knowledge tests passed');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

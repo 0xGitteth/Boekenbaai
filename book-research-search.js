@@ -200,8 +200,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const evidence=prepareAnalysisEvidence(book,allSources(),maxInputBytes);
   if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,coverage:fields(allSources())};
   const analysis=await analyzeBook({book,pages:allSources(),coordinator,maxInputBytes});
-  if(!analysis.ok)return {ok:false,status:'analysis_unavailable',attempts,coverage:fields(allSources())};
+  const analysisDetails={sourceCount:evidence.length,analysisMetrics:analysis.metrics||[]};
+  if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,coverage:fields(allSources())};
   return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,coverage:fields(allSources()),claims:analysis.value,
-    analysisProvider:analysis.provider||null,sourceCount:evidence.length};
+    analysisProvider:analysis.provider||null,...analysisDetails};
 }
 module.exports={INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};

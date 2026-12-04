@@ -374,6 +374,9 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           if(job.error==='benchmark_evidence_changed')item.append(make('p','hint','De opgeslagen bronnen zijn gewijzigd. Er is geen AI-verzoek uitgevoerd.'));
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
+        for(const metric of job.result?.analysisMetrics||[]){
+          item.append(make('p','hint','Analyse: '+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd.'));
+        }
         if(job.limits.maxIsbnLookups!==undefined)item.append(make('p','hint','Aanvullende ISBN-bronopvragen: '+(job.used?.isbn||0)+' / '+job.limits.maxIsbnLookups));
         if(job.result)item.append(make('p','hint',(job.result.sourceCount||0)+' bruikbare inhoudelijke bronnen.'));
         if(job.result?.autoKnowledge?.length)item.append(make('p','hint','Automatisch opgeslagen trefwoorden uit gecontroleerde ISBN-bronnen (aanwezig, niet automatisch hoofdthema): '+job.result.autoKnowledge.map(x=>x.label).join(', ')));

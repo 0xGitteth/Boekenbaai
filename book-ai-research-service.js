@@ -12,7 +12,7 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
-const BENCHMARK_VERSION=2;
+const BENCHMARK_VERSION=3;
 const BENCHMARK_INPUT_BYTES=3800;
 const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -422,6 +422,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     job.state='complete';if(!result.ok)job.error=result.status||'benchmark_unavailable';
     return {ok:true,state:job.state};
   }
+  if(Array.isArray(result.analysisMetrics))job.result.analysisMetrics=result.analysisMetrics.slice(0,job.limits.maxAiRequests);
   const beforeRevision=job.revision;
   // The opt-in is server-side only. Preserve the reviewed revision after our
   // own safe metadata writes so unrelated content proposals remain usable.
