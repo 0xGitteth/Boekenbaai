@@ -55,6 +55,16 @@ async function main(){
   assert.equal(approvedKnowledge(fragDb,fragDb.books[0]).length,0);
   assert.equal((await fragService.approveClaims({...fragApproval,confirmFragments:true},actor)).ok,true);
   assert.equal(approvedKnowledge(fragDb,fragDb.books[0])[0].sourceKind,'search_fragment');
+  for(const kind of ['primary','support']){
+    const candidateDb=structuredClone(db),candidateJob=candidateDb.aiBookResearch.jobs[0],candidateClaim=candidateJob.result.claims[0];
+    const candidateSource={sourceKind:'candidate_page',sourceUrl:'https://example.org/article',scope:'work',sourceAssessment:'substantive',sourceHash:'source',quoteHash:'quote'};
+    if(kind==='primary')Object.assign(candidateClaim,candidateSource);
+    else Object.assign(candidateClaim,{type:'summary',label:'Een meisje leert op de manege paardrijden en doet samen met haar vriendin mee aan een wedstrijd.',conceptId:null,support:[candidateSource]});
+    const candidateService=createResearchService({settings,loadDb:()=>candidateDb,commit:async fn=>fn(candidateDb),now:()=>now,autoSchedule:false});
+    const candidateView=candidateService.status().jobs[0],approval={jobId:candidateView.id,revision:candidateView.reviewRevision,claimIds:[candidateClaim.id],confirm:true};
+    assert.equal((await candidateService.approveClaims(approval,actor)).status,'fragment_confirmation_required');
+    assert.equal((await candidateService.approveClaims({...approval,confirmFragments:true},actor)).ok,true);
+  }
   assert.equal((await service.approveClaims({jobId:job.id,revision:'bad',claimIds:[job.result.claims[0].id],confirm:true},actor)).status,'stale_review');
   assert.equal((await service.approveClaims({jobId:job.id,revision:job.reviewRevision,claimIds:[job.result.claims[0].id],confirm:true},actor)).ok,true);
   assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
