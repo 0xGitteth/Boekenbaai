@@ -61,6 +61,10 @@ async function main(){
   assert.ok(all(root).some(n=>n.textContent.includes('kennis: uit')));
   assert.ok(all(root).some(n=>n.textContent.includes('Geen toegankelijke HTML-pagina')));
   assert.ok(all(root).some(n=>n.textContent.includes('Voorlopig zoekfragment')));
+  info.jobs[0].result.claims.push({id:'invalid',type:'summary',label:'Samenvatting',invalidContent:true});
+  await ui.refresh();
+  assert.ok(all(root).some(n=>n.textContent.includes('Historisch voorstel afgewezen')));
+  assert.ok(!all(root).some(n=>n.textContent.includes('Samenvatting: Samenvatting')));
   const fragmentCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
   fragmentCheck.checked=true;await fragmentCheck.fire('change');
   await all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan').fire('click');
