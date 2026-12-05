@@ -218,7 +218,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     }
   }
   let stop='query_limit';
-  for(let i=used.size;i<maxQueries&&pages.length<maxPages&&attemptBudget.remaining>0&&!halted();i++){
+  for(let i=used.size;i<maxQueries&&!halted();i++){
     const intent=await nextIntent(target,allSources(),used,coordinator);
     if(halted())break;
     if(!intent){stop='intents_exhausted';break;}
@@ -244,7 +244,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     for(const candidate of candidates){const ref=sourceReference(candidate.url);if(ref&&pending.size<8)pending.add(ref);}
     await checkpoint('sources_pending');
     let found=[],pageError=false;
-    if(!halted()){
+    if(!halted()&&attemptBudget.remaining>0&&pages.length<maxPages){
       // Reserve a share of the remaining attempted-page allowance for each
       // still possible search direction. A failed candidate or redirect must
       // not consume all page attempts before the next search can run.
