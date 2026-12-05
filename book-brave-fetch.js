@@ -332,13 +332,28 @@ function cleanResearchBody(value){
 // no other primary heading intervenes and the article has no foreign H1.
 function bodyForHeading(html,heading){
   const start=heading.index+heading[0].length;
-  const containers=[...html.matchAll(/<(article|main)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)];
+  // Collect nested containers independently. A main match must never
+  // consume the article matches inside it; bind to the innermost article.
+  const ranges=[],stack=[];
+  for(const tag of html.matchAll(/<(\/?)(article|main)\b[^>]*>/gi)){
+    const kind=tag[2].toLowerCase();
+    if(!tag[1]){stack.push({kind,index:tag.index,bodyStart:tag.index+tag[0].length});continue;}
+    const i=stack.map(x=>x.kind).lastIndexOf(kind);
+    if(i<0)continue;
+    const open=stack[i];stack.splice(i);
+    ranges.push({...open,bodyEnd:tag.index});
+  }
+  const bounded=body=>body.split(/<article\b|<h1\b/i)[0];
   for(const kind of ['article','main']){
-    for(const m of containers.filter(x=>x[1].toLowerCase()===kind)){
-      const bodyStart=m.index+m[0].indexOf('>')+1,bodyEnd=bodyStart+m[2].length;
-      if(heading.index>=bodyStart&&start<=bodyEnd)return html.slice(start,bodyEnd);
-      if(m.index>=start&&m.index-start<=1500&&!/<h1\b|<\/article\b|<\/main\b/i.test(html.slice(start,m.index))
-        &&!/<h1\b/i.test(m[2]))return m[2];
+    const containers=ranges.filter(x=>x.kind===kind);
+    const containing=containers.filter(x=>heading.index>=x.bodyStart&&start<=x.bodyEnd)
+      .sort((a,b)=>a.bodyEnd-a.bodyStart-(b.bodyEnd-b.bodyStart))[0];
+    if(containing)return bounded(html.slice(start,containing.bodyEnd));
+    const following=containers.filter(x=>x.index>=start&&x.index-start<=1500)
+      .sort((a,b)=>a.index-b.index)[0];
+    if(following&&!/<h1\b|<\/article\b|<\/main\b/i.test(html.slice(start,following.index))){
+      const body=html.slice(following.bodyStart,following.bodyEnd);
+      if(!/<h1\b/i.test(body))return bounded(body);
     }
   }
   return null;
@@ -694,9 +709,12 @@ function readResearchCandidate(html,url){
   const pieces=[];
   // Prefer meaningful paragraphs, but allow ordinary div/plain text.
   // Titles and author lines are included as observed, not copied from the target.
-  for(const m of body.matchAll(/<(h[1-6]|p|dt|dd|li|blockquote|tr)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)){
-    const value=cleanPublicResearchText(m[2],1200);
-    if(value.length>=8&&!pieces.includes(value))pieces.push(value);
+  // Split on visible block boundaries rather than matching only selected
+  // elements. This keeps plain text and nested div/span bylines in their
+  // original order, alongside paragraphs, regardless of site layout.
+  for(const chunk of body.replace(/\s+/g,' ').split(/<\/?(?:h[1-6]|p|div|section|article|main|dt|dd|li|blockquote|tr|th|td|br|figure|figcaption)\b[^>]*>/gi)){
+    const value=cleanPublicResearchText(chunk,1200);
+    if(value&&!pieces.includes(value))pieces.push(value);
     if(pieces.join('\n').length>=3000)break;
   }
   let prose=pieces.join('\n');

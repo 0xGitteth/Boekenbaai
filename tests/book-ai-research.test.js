@@ -251,6 +251,15 @@ async function main(){
   assert.equal(review.sourceKind,'analysis');assert.equal(review.confidence,'title_author');assert.equal(review.isbn,'');
   assert.ok(review.researchText.includes('manege'));assert.ok(!review.researchText.includes('Onverwant commentaar'));
   assert.equal(parseResearchPage(reviewHtml.replace('door Testauteur','door Andere Auteur'),targetFor(book),'https://example.org/review'),null);
+  const multiArticle='<main><article><h1>Boekverslag Testboek door Testauteur</h1><p>Een meisje gaat naar de manege en leert daar paardrijden. Zij oefent met haar vriendin en geniet van de lessen.</p></article><article><h2>Een ander boek</h2><p>FOREIGN_ARTICLE gaat over een jongen op een ruimteschip en mag niet aan het eerste boek worden gekoppeld.</p></article></main>';
+  const scoped=parseResearchPage(multiArticle,targetFor(book),'https://example.org/multi-article');
+  assert.ok(scoped?.researchText.includes('manege'));
+  assert.ok(!scoped.researchText.includes('FOREIGN_ARTICLE'));
+  const nestedArticle=multiArticle.replace('<p>Een meisje','<article><p>Een meisje').replace('de lessen.</p>','de lessen.</p></article>');
+  // Generic research remains available when the strict article scope is
+  // insufficient; it cannot be promoted to edition evidence.
+  assert.equal(parseResearchPage(nestedArticle,targetFor(book),'https://example.org/nested'),null);
+  assert.equal(readResearchCandidate(nestedArticle,'https://example.org/nested')?.confidence,'candidate');
   const counted=parseResearchPage(reviewHtml.replace('Reacties</h2>','<span>Reacties</span> (12)</h2>'),targetFor(book),'https://example.org/count');
   assert.ok(counted?.researchText.includes('manege'));assert.ok(!counted.researchText.includes('Onverwant commentaar'));
   const sidebar='<h1>Boekverslag Ander boek door Testauteur</h1><article><p>Dit andere boek heeft een lange inhoudelijke beschrijving. Deze tekst mag nooit aan het aangevraagde boek worden gekoppeld.</p></article><aside><h2>Recensie Testboek door Testauteur</h2></aside>';
@@ -394,6 +403,13 @@ async function main(){
   const oddUrl='https://example.org/article/odd',snippetUrl='https://example.net/info',foreignUrl='https://example.org/other-work';
   const oddHtml='<html><title>Leestips deze week</title><body><main><div>Testboek — Testauteur</div><div>Een meisje bezoekt met haar vriendin de manege en leert daar paardrijden. Ze oefenen voor een wedstrijd en helpen elkaar.</div><h2>Reacties (12)</h2><p>PRIVE_COMMENTAAR andere gebeurtenissen.</p></main></body></html>';
   assert.equal(parseResearchPage(oddHtml,target,oddUrl),null);
+  const mixedLayout='<html><head><title>Boekenblog</title></head><body><main><div><span>Matilda</span> — <span>Roald Dahl</span></div><p>Een slim meisje voelt zich thuis onbegrepen. Op school ontmoet zij een vriendelijke lerares die haar talenten ziet en haar helpt. Zij verzet zich tegen een strenge directrice en ontdekt dat zij bijzondere krachten bezit.</p><div class="comments"><p>FOREIGN_COMMENT</p></div></main></body></html>';
+  const mixed=readResearchCandidate(mixedLayout,'https://example.org/mixed-layout');
+  assert.equal(mixed?.confidence,'candidate');
+  assert.ok(mixed.researchText.includes('Matilda'));
+  assert.ok(mixed.researchText.includes('Roald Dahl'));
+  assert.ok(mixed.researchText.includes('vriendelijke lerares'));
+  assert.ok(!mixed.researchText.includes('FOREIGN_COMMENT'));
   const generic=readResearchCandidate(oddHtml,oddUrl);
   assert.equal(generic?.confidence,'candidate');assert.equal(generic?.sourceKind,'candidate_page');
   assert.ok(generic.researchText.includes('manege')&&generic.researchText.includes('Testauteur'));
