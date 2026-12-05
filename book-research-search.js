@@ -218,7 +218,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     }
   }
   let stop='query_limit';
-  for(let i=used.size;i<maxQueries&&!halted();i++){
+  for(let i=used.size;i<maxQueries&&(!resumeFrom||attemptBudget.remaining>0)&&!halted();i++){
     const intent=await nextIntent(target,allSources(),used,coordinator);
     if(halted())break;
     if(!intent){stop='intents_exhausted';break;}
