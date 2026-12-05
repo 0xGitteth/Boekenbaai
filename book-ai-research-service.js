@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,publicLimits,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareAnalysisEvidence,validClaimContent,provisionalKind,analyzeBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareAnalysisEvidence,validClaimContent,needsIndependentReview,analyzeBook}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade,latestCoverAudits,coverUndoMatches,restoreAutoCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -412,7 +412,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   if(!getLiveBook(db,job)){job.state='stale';job.error='stale_book';settleBatch(store(db),job,now);return {ok:false,status:'stale_book'};}
   if(!result||typeof result!=='object'){job.state='error';job.error='research_error';settleBatch(store(db),job,now);return {ok:false,status:'research_error'};}
   const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed'&&validClaimContent(c))
-    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash])}));
+    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash,...(Array.isArray(c.support)?c.support.map(x=>[x.sourceUrl,x.sourceHash,x.quoteHash]):[])])}));
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
   const previousAnalysis=Array.isArray(job.result?.analysisMetrics)?job.result.analysisMetrics:[];
@@ -478,7 +478,7 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,confirmFragments=fa
     return {ok:false,status:'stale_review'};
   const prior=new Set(job.approvedIds||[]),byId=new Map(job.result.claims.map(c=>[c.id,c]));
   if(claimIds.some(id=>prior.has(id)||!byId.has(id)||!validClaimContent(byId.get(id))))return {ok:false,status:'invalid_claims'};
-  if(claimIds.some(id=>provisionalKind(byId.get(id).sourceKind))&&confirmFragments!==true)
+  if(claimIds.some(id=>needsIndependentReview(byId.get(id)))&&confirmFragments!==true)
     return {ok:false,status:'fragment_confirmation_required'};
   const key=digest(job.identity),existing=s.knowledge[key]||{identity:job.identity,claims:[]};
   if(existing.identity!==job.identity||!Array.isArray(existing.claims))return {ok:false,status:'invalid_store'};
