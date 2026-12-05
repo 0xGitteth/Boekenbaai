@@ -1,9 +1,9 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
-const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates}=require('../book-brave-fetch');
+const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,readResearchCandidate}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
-const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook}=require('../book-research-knowledge');
+const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
@@ -336,7 +336,7 @@ async function main(){
       if(task.input.includes('"available"'))return {ok:true,value:task.validate({intent:'characters'})};
       return {ok:true,value:task.validate(claims),provider:'mock'};
     }}});
-  assert.deepEqual(intents,['isbn','characters']);assert.equal(outcome.ok,true);
+  assert.deepEqual(intents,['description','characters']);assert.equal(outcome.ok,true);
   assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,1);
   assert.ok(!JSON.stringify(outcome).includes('verzonnen informatie'));
   const metrics=[{provider:'groq',status:'invalid_schema',reportedTokens:200}];
@@ -354,10 +354,15 @@ async function main(){
     onCheckpoint:async x=>{assert.ok(!JSON.stringify(x).includes('manege'));return true;},
     coordinator:{ask:async task=>{
       const sources=JSON.parse(task.input).sources;
-      assert.equal(sources.length,1);assert.equal(sources[0].sourceKind,'search_fragment');
-      return {ok:true,value:task.validate({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+      assert.equal(sources.length,2);assert.ok(sources.every(s=>s.sourceKind==='search_fragment'));
+      const relevant=sources.find(s=>s.text.includes('manege')),unrelated=sources.find(s=>s!==relevant);
+      const assessments=[{sourceId:relevant.id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'},
+        {sourceId:unrelated.id,match:'other_work',quality:'unusable',identityQuote:''}];
+      return {ok:true,value:task.validate({assessments,claims:[
+        {type:'subject',label:'Paarden',relevance:'present',sourceId:relevant.id,quote:'over paarden'},
+        {type:'subject',label:'Ander verhaal',relevance:'present',sourceId:unrelated.id,quote:'heel ander verhaal'}]})};
     }}});
-  assert.equal(fragmentResult.fragmentSourceCount,1);
+  assert.equal(fragmentResult.fragmentSourceCount,2);assert.equal(fragmentResult.claims.length,1);
   assert.equal(fragmentResult.claims[0].scope,'work');
   assert.equal(fragmentResult.claims[0].sourceKind,'search_fragment');
   assert.ok(!JSON.stringify(fragmentResult).includes('manege'));
@@ -378,11 +383,80 @@ async function main(){
       const sources=JSON.parse(task.input).sources;
       assert.equal(sources.length,1);
       assert.equal(sources[0].sourceKind,'search_fragment');
-      return {ok:true,value:task.validate({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+      return {ok:true,value:task.validate({assessments:[{sourceId:sources[0].id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'}],claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
     }}});
   assert.equal(searchCount,2);assert.deepEqual(pageReads,[repeatedUrl]);
   assert.equal(repeatedExcerpt.ok,true);assert.equal(repeatedExcerpt.fragmentSourceCount,1);
   assert.equal(repeatedExcerpt.claims[0].conceptId,'horses');
+  // A page whose real title and author are ordinary divs (not H1 or
+  // schema.org) and whose search result has a generic heading must be
+  // read and evaluated by AI. A second source can add actual story detail.
+  const oddUrl='https://example.org/article/odd',snippetUrl='https://example.net/info',foreignUrl='https://example.org/other-work';
+  const oddHtml='<html><title>Leestips deze week</title><body><main><div>Testboek — Testauteur</div><div>Een meisje bezoekt met haar vriendin de manege en leert daar paardrijden. Ze oefenen voor een wedstrijd en helpen elkaar.</div><h2>Reacties (12)</h2><p>PRIVE_COMMENTAAR andere gebeurtenissen.</p></main></body></html>';
+  assert.equal(parseResearchPage(oddHtml,target,oddUrl),null);
+  const generic=readResearchCandidate(oddHtml,oddUrl);
+  assert.equal(generic?.confidence,'candidate');assert.equal(generic?.sourceKind,'candidate_page');
+  assert.ok(generic.researchText.includes('manege')&&generic.researchText.includes('Testauteur'));
+  assert.ok(!generic.researchText.includes('PRIVE_COMMENTAAR'));
+  assert.equal(pageMatchesTarget(target,{...generic,title:book.title,author:book.author,isbn:book.metadataIsbn,confidence:'isbn'}),false);
+  const foreignHtml='<main><h1>Een ander boek</h1><p>Een andere auteur schrijft een boek over voetbalwedstrijden en sporters. Dit is niet het aangevraagde werk en mag niet worden gebruikt.</p></main>';
+  const safeReads=[],candidateChecks=[],oneAnalysisDb={},oneAnalysisCalls=[];
+  const oneAnalysis=createCoordinator({providers:[{...smallCfg,models:['openai/gpt-oss-120b']}],commit:async fn=>fn(oneAnalysisDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      const payload=JSON.parse(options.body);oneAnalysisCalls.push(payload);
+      const sources=JSON.parse(payload.messages[1].content).sources;
+      assert.ok(payload.response_format.json_schema.schema.properties.assessments);
+      const actual=sources.find(x=>x.text.includes('manege')),fragment=sources.find(x=>x.text.includes('vriendin wint'));
+      const foreign=sources.find(x=>x.text.includes('voetbalwedstrijden'));
+      assert.ok(actual&&fragment&&foreign);
+      assert.equal(actual.sourceKind,'candidate_page');assert.equal(fragment.sourceKind,'search_fragment');
+      assert.ok(!JSON.stringify(sources).includes('PRIVE_COMMENTAAR'));
+      return new Response(JSON.stringify({usage:{total_tokens:1300},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
+        assessments:[
+          {sourceId:actual.id,match:'same_work',quality:'substantive',identityQuote:'Testboek — Testauteur'},
+          {sourceId:fragment.id,match:'same_work',quality:'limited',identityQuote:'Testboek van Testauteur'},
+          {sourceId:foreign.id,match:'other_work',quality:'unusable',identityQuote:''}],
+        claims:[
+          {type:'summary',label:'Een meisje leert paardrijden met haar vriendin en oefent voor een wedstrijd. Haar vriendin wint uiteindelijk de wedstrijd.',relevance:'central',sourceId:actual.id,quote:'Een meisje bezoekt met haar vriendin de manege en leert daar paardrijden. Ze oefenen voor een wedstrijd',support:[{sourceId:fragment.id,quote:'haar vriendin wint uiteindelijk de wedstrijd'}]},
+          {type:'subject',label:'Voetbal',relevance:'central',sourceId:foreign.id,quote:'voetbalwedstrijden',support:[]},
+          {type:'summary',label:'Dit is een verzonnen samenvatting met een ongeldig aanvullend broncitaat.',relevance:'central',sourceId:actual.id,quote:'manege',support:[{sourceId:fragment.id,quote:'NIET IN BRON'}]}
+        ]
+      })}}]}));
+    }});
+  const broad=await researchBook({book,maxQueries:1,maxPages:2,maxInputBytes:3800,
+    searcher:{search:async(_target,intent)=>{
+      assert.equal(intent,'description');
+      return {ok:true,provider:'tavily',pages:[
+        {title:'Leestips deze week',url:oddUrl,snippets:[]},
+        {title:'Een ander boek',url:foreignUrl,snippets:[]},
+        {title:'Testboek van Testauteur',url:snippetUrl,snippets:['In Testboek van Testauteur komt de wedstrijd terug: haar vriendin wint uiteindelijk de wedstrijd. De meisjes vieren dit samen.']}
+      ]};
+    }},
+    readPages:async(input,target,options)=>discoverPages({pages:input.pages.filter(p=>p.url!==snippetUrl)},target,{...options,fetchPage:async url=>{
+      safeReads.push(url);
+      if(url.endsWith('/robots.txt'))return {status:404,body:''};
+      return {status:200,body:url===oddUrl?oddHtml:foreignHtml,finalUrl:url};
+    }}),
+    onCheckpoint:async x=>{candidateChecks.push(x);assert.ok(!JSON.stringify(x).includes('manege'));return true;},coordinator:oneAnalysis});
+  assert.equal(broad.ok,true);assert.equal(broad.claims.length,1);assert.equal(broad.claims[0].type,'summary');
+  assert.equal(broad.claims[0].support.length,1);assert.equal(broad.claims[0].scope,'work');
+  assert.equal(needsIndependentReview(broad.claims[0]),true);
+  assert.equal(broad.candidatePageCount,2);assert.equal(broad.fragmentSourceCount,1);
+  assert.ok(broad.sourceDiagnostics.some(x=>x.reason==='candidate_for_ai'));
+  assert.equal(broad.analysisMetrics[0].validationCounts.candidateOtherWork,1);
+  assert.equal(broad.analysisMetrics[0].validationCounts.invalidSupport,1);
+  assert.equal(broad.analysisMetrics[0].validationCounts.candidateClaimRejected,1);
+  assert.equal(oneAnalysisCalls.length,1);assert.ok(broad.analysisMetrics[0].reservedTokens<=8000);
+  assert.equal(safeReads.filter(x=>!x.endsWith('/robots.txt')).length,2);
+  assert.ok(candidateChecks.at(-1).candidateUrls.includes(oddUrl));
+  assert.ok(!JSON.stringify(broad).includes('Ze oefenen voor een wedstrijd'));
+  const provisional=prepareEvidence(book,[generic]);
+  const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
+  assert.equal(proposals(book,provisional,unassessed),null);
+  assert.equal(proposals(book,provisional,{...unassessed,assessments:[{sourceId:'s1',match:'same_work',quality:'substantive',identityQuote:'verzonnen identiteit'}]}),null);
+  assert.equal(proposals(book,provisional,{...unassessed,assessments:[{sourceId:'s1',match:'uncertain',quality:'limited',identityQuote:'Testboek'}]}),null);
+  const strictComment=wiki.replace('<h2>Plot</h2>','<p>A clever child makes a friend at school and learns to use her talents to help a teacher in need.</p><h2>Reacties (12)</h2><h3>Samenvatting</h3>').replace('A clever child is misunderstood at home. At school she finds a supportive teacher and confronts a cruel headmistress.','FOREIGN_COMMENT unrelated reader response that should never be part of the book.');
+  assert.ok(!parseResearchPage(strictComment,matilda,'https://example.org/comment')?.researchText.includes('FOREIGN_COMMENT'));
   const visitedQueries=[],shares=[],attemptedPages=[];
   const allocation=await researchBook({book,maxQueries:2,maxPages:4,cachedSources:[page],
     searcher:{search:async(_target,intent)=>{visitedQueries.push(intent);return {ok:true,provider:'tavily',pages:[1,2,3,4].map(n=>({title:book.title,url:'https://example.org/'+intent+'/'+n,snippets:[]}))};}},
