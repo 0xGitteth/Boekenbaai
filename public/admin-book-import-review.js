@@ -231,7 +231,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     const typeNames={subject:'Onderwerp',theme:'Thema',genre:'Genre',motif:'Motief',activity:'Activiteit',story_element:'Verhaalelement',
       reading_trait:'Leeskenmerk',content_warning:'Inhoudswaarschuwing',summary:'Samenvatting',character:'Personage',
       character_development:'Karakterontwikkeling',setting:'Plaats',time:'Tijd',perspective:'Vertelperspectief',structure:'Opbouw',
-      title_explanation:'Titelverklaring',conflict:'Conflict',reading_level:'Leesniveau',audience:'Doelgroep',discussion_question:'Bespreekvraag'};
+      title_explanation:'Titelverklaring',conflict:'Conflict',reading_level:'Leesniveau',audience:'Doelgroep',discussion_question:'Bespreekvraag',key_fact:'Kerninformatie',anecdote:'Anekdote',approach:'Invalshoek'};
     function active(){return (data?.jobs||[]).some(j=>j.state==='queued'||j.state==='running');}
     function updateStart(){
       start.disabled=busy||!data?.enabled||active()||!bookSelect.value;
@@ -370,7 +370,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(Number.isInteger(metric.maxOutputTokens))parts.push('Uitvoer: '+(metric.completionTokens??'onbekend')+' / '+metric.maxOutputTokens+' tokens');
         if(Number.isInteger(metric.reasoningTokens))parts.push('Redeneertokens: '+metric.reasoningTokens);
         const rejects=metric.validationCounts||{};
-        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden'})){
+        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden',invalidContent:'Ongeldige inhoud',summaryRejected:'Samenvatting afgewezen',summaryMissing:'Geen samenvatting voorgesteld'})){
           if(Number.isInteger(rejects[key])&&rejects[key]>0)parts.push(label+': '+rejects[key]);
         }
         return parts.length?' · '+parts.join(' · '):'';
@@ -400,7 +400,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(diagnostics.length){
           const details=make('details','bb-review__brave-items');
           details.append(make('summary','','Bronpogingen en resultaten ('+diagnostics.length+')'));
-          const reasons={verified:'Gecontroleerde bron',identity_or_content_mismatch:'Identiteit of inhoud niet herkend',robots_unavailable:'Robotsbeleid niet bereikbaar',robots_disallowed:'Robotsbeleid staat ophalen niet toe',redirect_followed:'Doorverwijzing gevolgd',redirect_budget_or_duplicate:'Doorverwijzing niet binnen resterende limiet',timeout:'Time-out',not_html:'Geen toegankelijke HTML-pagina',too_large:'Bron te groot',request_error:'Verbindingsfout',source_unavailable:'Bron niet bereikbaar'};
+          const reasons={verified:'Gecontroleerde bron',identity_or_content_mismatch:'Identiteit of inhoud niet herkend',work_identity_mismatch:'Titel van het werk niet herkend',work_author_mismatch:'Auteur van het werk niet bevestigd',edition_identity_mismatch:'Afwijkende editie zonder bruikbare werktekst',no_research_content:'Geen bruikbare inhoud op de pagina',robots_unavailable:'Robotsbeleid niet bereikbaar',robots_disallowed:'Robotsbeleid staat ophalen niet toe',redirect_followed:'Doorverwijzing gevolgd',redirect_budget_or_duplicate:'Doorverwijzing niet binnen resterende limiet',timeout:'Time-out',not_html:'Geen toegankelijke HTML-pagina',too_large:'Bron te groot',request_error:'Verbindingsfout',source_unavailable:'Bron niet bereikbaar'};
           for(const d of diagnostics){
             const line=make('p','hint',(reasons[d.reason]||d.reason)+(d.httpStatus?' · HTTP '+d.httpStatus:'')+' · ');
             const link=sourceLink({sourceUrl:d.url});if(link)line.append(link);details.append(line);
@@ -467,6 +467,10 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         const checks=[];
         for(const claim of job.result?.claims||[]){
           const row=make('div','bb-review__brave-items');
+          if(claim.invalidContent===true){
+            row.append(make('p','hint','Historisch voorstel afgewezen: samenvatting bevat geen bruikbare tekst.'));
+            item.append(row);continue;
+          }
           const checked=(job.approvedIds||[]).includes(claim.id);
           const input=make('input');input.type='checkbox';input.checked=checked||(job.state==='review'&&selectedClaims.get(job.id)?.has(claim.id)===true);input.disabled=checked||job.state!=='review';
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
