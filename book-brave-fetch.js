@@ -304,7 +304,153 @@ function parseBookPage(html,target,url) {
 // Separate work-level reading of book reviews/analyses. The legacy edition
 // parser remains unchanged. Never use review article text to fill edition
 // facts. Require an exact book heading and full author, not a title substring.
-function parseResearchPage(html,target,url){
+// Work-level identity and content recognition is separate from the edition
+// parser. Explicit book qualifiers and article headings are not new ISBNs.
+function researchHeadingMatches(target,value){
+  const heading=String(value||'').replace(/\s+\|\s+.*$/,'').replace(/\s*\(\s*\d{1,2}e?\s+klas\s+[^)]{1,35}\)\s*$/i,'');
+  const lead=heading.match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?:\s+(?:nederlands|engels))?\s+(.+)$/i);
+  if(!lead)return false;
+  const title=normalize(target.title),author=normalize(target.author);
+  const rest=normalize(lead[1]);
+  if([title+' '+author,author+' '+title].includes(rest))return true;
+  const explicit=lead[1].match(/^(.+?)\s+(?:door|van|by)\s+(.+)$/i);
+  return Boolean(explicit&&normalize(explicit[1])===title&&equivalentAuthorName(explicit[2],target.author));
+}
+function researchTitleMatches(target,value){
+  const heading=String(value||'').replace(/\s+\|\s+.*$/,'').trim();
+  return sameWorkTitle(target.title,heading,target.author)
+    ||normalize(heading.replace(/\s*\((?:boek|roman|novel|book)\)\s*$/i,''))===normalize(target.title);
+}
+function cleanResearchBody(value){
+  const text=String(value||'').replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ');
+  const cutoff=[...text.matchAll(/<h[2-6]\b[^>]*>([\s\S]*?)<\/h[2-6]\s*>/gi)].find(m=>
+    /^(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen|comments|references|external links|see also)\b/i.test(visibleText(m[1],200)));
+  return cutoff?text.slice(0,cutoff.index):text;
+}
+// Bind work identity to one content container, not the first article on
+// the page. A title immediately before the article is supported only if
+// no other primary heading intervenes and the article has no foreign H1.
+function bodyForHeading(html,heading){
+  const start=heading.index+heading[0].length;
+  // Collect nested containers independently. A main match must never
+  // consume the article matches inside it; bind to the innermost article.
+  const ranges=[],stack=[];
+  for(const tag of html.matchAll(/<(\/?)(article|main)\b[^>]*>/gi)){
+    const kind=tag[2].toLowerCase();
+    if(!tag[1]){stack.push({kind,index:tag.index,bodyStart:tag.index+tag[0].length});continue;}
+    const i=stack.map(x=>x.kind).lastIndexOf(kind);
+    if(i<0)continue;
+    const open=stack[i];stack.splice(i);
+    ranges.push({...open,bodyEnd:tag.index});
+  }
+  const bounded=body=>body.split(/<article\b|<h1\b/i)[0];
+  for(const kind of ['article','main']){
+    const containers=ranges.filter(x=>x.kind===kind);
+    const containing=containers.filter(x=>heading.index>=x.bodyStart&&start<=x.bodyEnd)
+      .sort((a,b)=>a.bodyEnd-a.bodyStart-(b.bodyEnd-b.bodyStart))[0];
+    if(containing)return bounded(html.slice(start,containing.bodyEnd));
+    const following=containers.filter(x=>x.index>=start&&x.index-start<=1500)
+      .sort((a,b)=>a.index-b.index)[0];
+    if(following&&!/<h1\b|<\/article\b|<\/main\b/i.test(html.slice(start,following.index))){
+      const body=html.slice(following.bodyStart,following.bodyEnd);
+      if(!/<h1\b/i.test(body))return bounded(body);
+    }
+  }
+  return null;
+}
+function workAnalysisPage(target,location,text){
+  return {title:target.title,author:target.author,isbn:'',confidence:'title_author',
+    sourceUrl:location.href,origin:location.hostname,sourceKind:'analysis',
+    description:'',tags:[],researchText:text};
+}
+function labelledWorkAuthors(html){
+  const names=[];
+  for(const m of html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>\s*<td\b[^>]*>([\s\S]*?)<\/td>/gi)){
+    if(/^(?:auteur|author|schrijver|written by)$/i.test(visibleText(m[1],80)))names.push(visibleText(m[2],220));
+  }
+  for(const m of html.matchAll(/<(h[2-6]|p|dt|div|span)\b[^>]*>([\s\S]{0,600}?)<\/\1>/gi)){
+    const value=visibleText(m[2],350);
+    const match=value.match(/^(?:geschreven door|written by|auteur\s*:|author\s*:|schrijver\s*:)\s*(.+)$/i);
+    if(match)names.push(match[1]);
+  }
+  return names;
+}
+function extractWorkAnalysis(html,target,location,report){
+  // Ignore unrelated navigation and sidebar headings before matching.
+  // Keep the main article header because it can contain the book title.
+  html=html.replace(/<(script|style|noscript|nav|aside|footer|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ');
+  const headings=[...html.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)].slice(0,30);
+  const primary=headings.find(m=>m[1]==='1');
+  // A related review link must never authenticate the first article.
+  const review=primary&&researchHeadingMatches(target,visibleText(primary[2],500))?primary:null;
+  if(review){
+    const text=visibleText(cleanResearchBody(bodyForHeading(html,review)),5000);
+    if(text.length<90){report('no_research_content');return null;}
+    return workAnalysisPage(target,location,text);
+  }
+  // An exact title can be qualified with "(novel)" or "(boek)" but
+  // not "(film)", a sequel number, or an arbitrary subtitle.
+  // Some official pages separate "Het boek van X" and the actual title.
+  const heading=headings.find((m,i)=>{
+    const value=visibleText(m[2],500);
+    if(m===primary&&researchTitleMatches(target,value))return true;
+    const previous=headings[i-1];
+    // Multiple primary H1s are admissible only for an explicitly composite
+    // title on a generic book page, never a related book elsewhere.
+    if(!primary||m[1]!=='1'||!previous||m.index-previous.index>600
+      ||! /^(?:het boek|the book|boek|book)$/i.test(visibleText(primary[2],100)))return false;
+    const prefix=visibleText(previous[2],350).match(/^(?:het boek van|the book by)\s+(.+?)\s*:?\s*$/i);
+    return Boolean(prefix&&normalize(prefix[1]+' '+value)===normalize(target.title));
+  });
+  // A review whose title is followed by a separately labelled author is
+  // also admissible. Do not rely on a surname anywhere in the navigation.
+  const reviewTitle=primary&&(()=>{
+    const lead=visibleText(primary[2],500).match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?:\s+(?:nederlands|engels))?\s+(.+)$/i);
+    return lead&&normalize(lead[1])===normalize(target.title)?primary:null;
+  })();
+  if(!heading&&!reviewTitle){report('work_identity_mismatch');return null;}
+  const selected=heading||reviewTitle;
+  const afterTitle=selected.index+selected[0].length;
+  const container=bodyForHeading(html,selected);
+  // Scope all extraction to the selected work; a second H1 starts another
+  // work. For a page without semantic containers use a bounded continuation.
+  const scope=(container??html.slice(afterTitle,afterTitle+90000)).split(/<h1\b/i)[0].slice(0,90000);
+  const body=cleanResearchBody(scope);
+  const candidates=labelledWorkAuthors(body.slice(0,2200));
+  // A labelled author in this book's infobox can be below the intro.
+  if(!candidates.length&&heading){
+    for(const table of body.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi)){
+      if(/\binfobox\b/i.test(attributes(table[1]).class||''))candidates.push(...labelledWorkAuthors(table[2]));
+    }
+  }
+  if(!candidates.length||!candidates.every(name=>equivalentAuthorName(name,target.author))){
+    report('work_author_mismatch');return null;
+  }
+  const parts=[];
+  // Prefer explicitly marked plot/description sections, never page footer,
+  // reference lists or adaptation descriptions. Other ISBNs remain work-only.
+  const section=/<h[2-6]\b[^>]*>([\s\S]*?)<\/h[2-6]\s*>/gi;
+  for(const m of body.matchAll(section)){
+    if(!/^(?:plot|verhaal|inhoud|samenvatting|description|beschrijving|omschrijving|over het boek)(?:\s+edit|\s+bewerken)?$/i.test(visibleText(m[1],150)))continue;
+    const after=body.slice(m.index+m[0].length,m.index+m[0].length+40000).split(/<h[1-6]\b/i)[0];
+    const paragraphs=[...cleanResearchBody(after).matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(p=>visibleText(p[1],2500)).filter(Boolean);
+    if(paragraphs.length)parts.push(paragraphs.join(' '));
+  }
+  if(!parts.length&&reviewTitle&&body)parts.push(visibleText(body,5000));
+  if(!parts.length){
+    // Adjacent description paragraphs after the verified title/author.
+    // The following unrelated section must not be included.
+    const adjacent=body.slice(0,12000)
+      .replace(/<h[2-6]\b[^>]*>\s*(?:geschreven door|written by|auteur\s*:|author\s*:)[\s\S]*?<\/h[2-6]>/i,'')
+      .split(/<h[1-6]\b/i)[0];
+    parts.push(...[...cleanResearchBody(adjacent).matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(p=>visibleText(p[1],2500)));
+    parts.push(...labelledDescriptions(body));
+  }
+  const text=parts.map(narrativeDescription).filter(Boolean).join('\n').slice(0,5000);
+  if(text.length<90){report('no_research_content');return null;}
+  return workAnalysisPage(target,location,text);
+}
+function parseResearchPage(html,target,url,report=()=>{}){
   if(typeof html!=='string'||html.length>700000)return null;
   let location;
   try{location=safeCoverUrl(url);if(location.protocol!=='https:')return null;}catch{return null;}
@@ -339,7 +485,7 @@ function parseResearchPage(html,target,url){
   }
   // An exact ISBN cannot override a conflicting explicitly supplied author.
   const sourceAuthorMatches=base?.author&&equivalentAuthorName(base.author,target.author);
-  if(base&&base.author&&!sourceAuthorMatches)return null;
+  if(base&&base.author&&!sourceAuthorMatches){report('work_author_mismatch');return null;}
   if(base&&(base.confidence==='isbn'||(sameWorkTitle(target.title,base.title,target.author)&&sourceAuthorMatches))){
     const sourceTerms={};
     const values=x=>(Array.isArray(x)?x:[x]).map(asOne).filter(x=>typeof x==='string'&&x.trim()).slice(0,40);
@@ -352,29 +498,16 @@ function parseResearchPage(html,target,url){
       const terms=values(value);
       if(terms.length)sourceTerms[key]=terms;
     }
-    return {...base,title:target.title,author:target.author,sourceTerms};
+    if(base.isbn&&base.isbn!==target.isbn){
+      if(base.description&&sourceAuthorMatches&&sameWorkTitle(target.title,base.title,target.author))
+        return workAnalysisPage(target,location,base.description);
+      report('edition_identity_mismatch');return null;
+    }
+    const result={...base,title:target.title,author:target.author,sourceTerms};
+    if(base.confidence==='isbn'||base.description||base.tags.length||Object.keys(sourceTerms).length)return result;
+    return extractWorkAnalysis(html,target,location,report);
   }
-  const h1=html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i);
-  if(!h1)return null;
-  const heading=normalize(visibleText(h1[1],500));
-  const lead=heading.match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?: nederlands| engels)?\s+(.+)$/);
-  if(!lead)return null;
-  const full=[title+' '+author,title+' door '+author,title+' van '+author,author+' '+title];
-  const article=html.match(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/i)
-    ||html.match(/<main\b[^>]*>([\s\S]*?)<\/main\s*>/i);
-  if(!article)return null;
-  const body=article[1].replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ')
-    .split(/<h[2-6]\b[^>]*>\s*(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen)\b/i)[0];
-  const researchText=visibleText(body,5000);
-  const labelledAuthor=normalize(researchText.slice(0,500));
-  if(!full.includes(lead[1])&&!(lead[1]===title&&
-    (' '+labelledAuthor+' ').includes(' auteur '+author+' ')))return null;
-  if(researchText.length<90)return null;
-  // A review can describe a work, not its specific paperback/hardback.
-  // Never emit its ISBN, page count, cover, year, etc. as edition evidence.
-  return {title:target.title,author:target.author,isbn:'',confidence:'title_author',
-    sourceUrl:location.href,origin:location.hostname,sourceKind:'analysis',
-    description:'',tags:[],researchText};
+  return extractWorkAnalysis(html,target,location,report);
 }
 // Race non-abortable DNS/policy promises against the same end-to-end deadline.
 // Late resolutions/rejections are handled without opening another connection.
@@ -545,8 +678,68 @@ function candidateMayMatch(target,candidate){
     .map(normalize).filter(part=>part.length>=7&&part.split(' ').length>=2)
     .some(part=>(' '+title+' ').includes(' '+part+' '));
 }
-async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},onDiagnostic=()=>{},parsePage=parseBookPage,attemptBudget=null}={}) {
-  const candidates=rankPublisherCandidates((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
+// Generic, session-only research reader. Never returns an edition record.
+// Search result headings cannot authenticate the original fetched page.
+// Retain observed heading/byline, public prose and infobox text; avoid
+// navigation, forms, comments, scripts and contact information.
+function cleanPublicResearchText(value,max=2500){
+  return visibleText(value,max*3)
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,' ')
+    .replace(/(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|0\d{1,3})[\s.-]\d[\d\s.-]{6,12}\d/g,' ')
+    .replace(/\s+/g,' ').trim().slice(0,max);
+}
+function readResearchCandidate(html,url){
+  if(typeof html!=='string'||html.length>700000)return null;
+  let location;
+  try{location=safeCoverUrl(url);if(location.protocol!=='https:')return null;}catch{return null;}
+  const meta=metaFields(html),structured=jsonldBook(html);
+  const titleTag=html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i);
+  const stripped=html.replace(/<!--[\s\S]*?-->/g,' ').replace(/<(script|style|noscript|nav|aside|footer|form|button|iframe|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ');
+  const primary=stripped.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i);
+  const heading=cleanPublicResearchText(primary?.[1]||meta['og:title']||titleTag?.[1]||'',220);
+  const region=stripped.match(/<main\b[^>]*>([\s\S]*?)<\/main\s*>/i)
+    ||stripped.match(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/i)
+    ||stripped.match(/<body\b[^>]*>([\s\S]*?)<\/body\s*>/i);
+  // Remove comments sections by common structural markers as well as
+  // headings, without requiring any particular layout or site.
+  const body=cleanResearchBody((region?.[1]||stripped)
+    .split(/<(?:div|section|ol|ul)\b[^>]*(?:id|class)\s*=\s*["'][^"']*\b(?:comments?|reacties|related-posts)\b[^"']*["'][^>]*>/i)[0]);
+  const observedAuthor=cleanPublicResearchText(asOne(structured.author)||meta['book:author']||meta.author||'',180);
+  const description=cleanPublicResearchText(asOne(structured.description)||meta.description||meta['og:description']||'',700);
+  const pieces=[];
+  // Prefer meaningful paragraphs, but allow ordinary div/plain text.
+  // Titles and author lines are included as observed, not copied from the target.
+  // Split on visible block boundaries rather than matching only selected
+  // elements. This keeps plain text and nested div/span bylines in their
+  // original order, alongside paragraphs, regardless of site layout.
+  for(const chunk of body.replace(/\s+/g,' ').split(/<\/?(?:h[1-6]|p|div|section|article|main|dt|dd|li|blockquote|tr|th|td|br|figure|figcaption)\b[^>]*>/gi)){
+    const value=cleanPublicResearchText(chunk,1200);
+    if(value&&!pieces.includes(value))pieces.push(value);
+    if(pieces.join('\n').length>=3000)break;
+  }
+  let prose=pieces.join('\n');
+  if(prose.length<140)prose=cleanPublicResearchText(body,2400);
+  const researchText=[heading,observedAuthor,description,prose].filter(Boolean).join('\n').slice(0,3000);
+  if(researchText.length<100||((researchText.match(/\p{L}+/gu)||[]).length<14))return null;
+  return {confidence:'candidate',sourceKind:'candidate_page',sourceUrl:location.href,researchText};
+}
+function rankResearchCandidates(candidates,target){
+  const score=candidate=>{
+    try{
+      const url=new URL(candidate.url),host=url.hostname.toLowerCase(),path=url.pathname.toLowerCase();
+      const commerce=/(?:^|\.)(?:marktplaats\.nl|ebay\.[a-z.]+|amazon\.[a-z.]+|abebooks\.[a-z.]+)$/.test(host)
+        ||/(?:^|\/)(?:search|zoeken|zoekresultaten|listing|lst|plp)(?:\/|$)/.test(path);
+      const review=researchHeadingMatches(target,candidate.title)||/(?:^|\/)(?:boekverslag|boekbespreking|verslag|recensie)(?:\/|-)/.test(path);
+      const reference=/(?:^|\.)(?:wikipedia\.org|bibliotheek\.nl|lezenvoordelijst\.nl)$/.test(host);
+      return (commerce?-30:0)+(review?12:0)+(reference?9:0)+(candidateMayMatch(target,candidate)?8:0)+(researchTitleMatches(target,candidate.title)?5:0)
+        +(narrativeDescription(snippetText(candidate))?3:0);
+    }catch{return -100;}
+  };
+  return rankPublisherCandidates(candidates,target).sort((a,b)=>score(b)-score(a));
+}
+async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},onDiagnostic=()=>{},parsePage=parseBookPage,attemptBudget=null,onResearchCandidate=null}={}) {
+  const rank=parsePage===parseResearchPage?rankResearchCandidates:rankPublisherCandidates;
+  const candidates=rank((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
   const outputs=[];
   const visited=attemptBudget?.visited||new Set(),robots=attemptBudget?.robots||new Map();
   async function takeAttempt(url){
@@ -580,7 +773,7 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
   for(const candidate of candidates){
     if(outputs.length>=maxPages||(attemptBudget&&attemptBudget.remaining<=0))break;
     // Search metadata is only used for coarse preselection.
-    if(!candidateMayMatch(target,candidate))continue;
+    if(!onResearchCandidate&&!candidateMayMatch(target,candidate))continue;
     let u;try{u=safeCoverUrl(candidate.url);if(u.protocol!=='https:')continue;}catch{continue;}
     u.hash='';
     if(!await takeAttempt(u.href))continue;
@@ -607,8 +800,17 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
       onDiagnostic(failureDetail(u.href,'page',page));
       continue;
     }
-    const parsed=parsePage(page.body,target,page.finalUrl||u.href);
-    onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:parsed?'verified':'identity_or_content_mismatch',httpStatus:page.status,elapsedMs:page.elapsedMs});
+    let rejection='identity_or_content_mismatch';
+    let parsed=null;
+    try{parsed=parsePage(page.body,target,page.finalUrl||u.href,reason=>{if(['work_identity_mismatch','work_author_mismatch','edition_identity_mismatch','no_research_content'].includes(reason))rejection=reason;});}
+    catch(error){if(!onResearchCandidate)throw error;rejection='identity_or_content_mismatch';}
+    // The strict parser continues to own edition evidence. The research
+    // reader is a separate path and does not inherit the parser's verdict.
+    const generic=onResearchCandidate?readResearchCandidate(page.body,page.finalUrl||u.href):null;
+    const strictLength=(parsed?.description||'').length+(parsed?.researchText||'').length;
+    const candidateAccepted=generic&&(!parsed||strictLength<90||generic.researchText.length>strictLength+200)&&onResearchCandidate(generic)===true;
+    onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:parsed?'verified':candidateAccepted?'candidate_for_ai':rejection,httpStatus:page.status,elapsedMs:page.elapsedMs});
+    if(parsed&&candidateAccepted)onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:'candidate_for_ai',httpStatus:page.status,elapsedMs:page.elapsedMs});
     if(parsed)outputs.push(parsed);
   }
   return outputs;
@@ -623,4 +825,4 @@ function selectImageResult(images,target) {
   return '';
 }
 module.exports={normalize,sameWorkTitle,matchTitleAuthor,parseMonthlyRemaining,queryFor,fetchBrave,
-  parseBookPage,parseResearchPage,fetchHtml,robotsAllowed,discoverPages,selectImageResult,rankPublisherCandidates,candidateMayMatch};
+  parseBookPage,parseResearchPage,fetchHtml,robotsAllowed,discoverPages,selectImageResult,rankPublisherCandidates,rankResearchCandidates,researchHeadingMatches,candidateMayMatch,readResearchCandidate,cleanPublicResearchText};

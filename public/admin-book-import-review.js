@@ -231,7 +231,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     const typeNames={subject:'Onderwerp',theme:'Thema',genre:'Genre',motif:'Motief',activity:'Activiteit',story_element:'Verhaalelement',
       reading_trait:'Leeskenmerk',content_warning:'Inhoudswaarschuwing',summary:'Samenvatting',character:'Personage',
       character_development:'Karakterontwikkeling',setting:'Plaats',time:'Tijd',perspective:'Vertelperspectief',structure:'Opbouw',
-      title_explanation:'Titelverklaring',conflict:'Conflict',reading_level:'Leesniveau',audience:'Doelgroep',discussion_question:'Bespreekvraag'};
+      title_explanation:'Titelverklaring',conflict:'Conflict',reading_level:'Leesniveau',audience:'Doelgroep',discussion_question:'Bespreekvraag',key_fact:'Kerninformatie',anecdote:'Anekdote',approach:'Invalshoek'};
     function active(){return (data?.jobs||[]).some(j=>j.state==='queued'||j.state==='running');}
     function updateStart(){
       start.disabled=busy||!data?.enabled||active()||!bookSelect.value;
@@ -370,7 +370,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(Number.isInteger(metric.maxOutputTokens))parts.push('Uitvoer: '+(metric.completionTokens??'onbekend')+' / '+metric.maxOutputTokens+' tokens');
         if(Number.isInteger(metric.reasoningTokens))parts.push('Redeneertokens: '+metric.reasoningTokens);
         const rejects=metric.validationCounts||{};
-        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden'})){
+        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden',invalidContent:'Ongeldige inhoud',summaryRejected:'Samenvatting afgewezen',summaryMissing:'Geen samenvatting voorgesteld',candidateMatched:'Kandidaatbronnen passend volgens AI',candidateOtherWork:'Ander boek',candidateUncertain:'Werk onzeker',candidateUnusable:'Bron onvoldoende bruikbaar',candidateAssessmentMissing:'Bronbeoordeling ontbreekt',candidateIdentityMismatch:'Identiteitscitaat niet gevonden',candidateClaimRejected:'Voorstel uit niet-bevestigde kandidaatbron',invalidSupport:'Aanvullend broncitaat ongeldig'})){
           if(Number.isInteger(rejects[key])&&rejects[key]>0)parts.push(label+': '+rejects[key]);
         }
         return parts.length?' · '+parts.join(' · '):'';
@@ -392,7 +392,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           item.append(make('p','hint','Analyse: '+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
         }
         if(job.limits.maxIsbnLookups!==undefined)item.append(make('p','hint','Aanvullende ISBN-bronopvragen: '+(job.used?.isbn||0)+' / '+job.limits.maxIsbnLookups));
-        if(job.result)item.append(make('p','hint',Math.max(0,(job.result.sourceCount||0)-(job.result.fragmentSourceCount||0))+' gecontroleerde inhoudelijke bronnen · '+(job.result.fragmentSourceCount||0)+' voorlopige zoekfragmentbronnen.'));
+        if(job.result)item.append(make('p','hint',Math.max(0,(job.result.sourceCount||0)-(job.result.fragmentSourceCount||0)-(job.result.candidatePageCount||0))+' gecontroleerde bronnen · '+(job.result.candidatePageCount||0)+' voorlopige webpagina’s · '+(job.result.fragmentSourceCount||0)+' voorlopige zoekfragmentbronnen.'));
         if(job.result?.autoKnowledge?.length)item.append(make('p','hint','Automatisch opgeslagen trefwoorden uit gecontroleerde ISBN-bronnen (aanwezig, niet automatisch hoofdthema): '+job.result.autoKnowledge.map(x=>x.label).join(', ')));
         for(const change of job.result?.autoEdition||[])item.append(make('p','hint','Automatisch aangevuld: '+({pageCount:'paginatal',publisher:'uitgever',publishedYear:'uitgavejaar',language:'taal'}[change.field]||change.field)+' = '+change.after));
         if(job.checkpoint)item.append(make('p','hint','Bronpogingen: '+(job.used?.pages??job.checkpoint.pageAttempts)+' / '+job.limits.maxPages+' · Zoekrichtingen gestart: '+job.checkpoint.intents.length));
@@ -400,7 +400,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(diagnostics.length){
           const details=make('details','bb-review__brave-items');
           details.append(make('summary','','Bronpogingen en resultaten ('+diagnostics.length+')'));
-          const reasons={verified:'Gecontroleerde bron',identity_or_content_mismatch:'Identiteit of inhoud niet herkend',robots_unavailable:'Robotsbeleid niet bereikbaar',robots_disallowed:'Robotsbeleid staat ophalen niet toe',redirect_followed:'Doorverwijzing gevolgd',redirect_budget_or_duplicate:'Doorverwijzing niet binnen resterende limiet',timeout:'Time-out',not_html:'Geen toegankelijke HTML-pagina',too_large:'Bron te groot',request_error:'Verbindingsfout',source_unavailable:'Bron niet bereikbaar'};
+          const reasons={verified:'Gecontroleerde bron',candidate_for_ai:'Originele pagina gelezen, identiteit te beoordelen door AI',identity_or_content_mismatch:'Identiteit of inhoud niet herkend',work_identity_mismatch:'Titel van het werk niet herkend',work_author_mismatch:'Auteur van het werk niet bevestigd',edition_identity_mismatch:'Afwijkende editie zonder bruikbare werktekst',no_research_content:'Geen bruikbare inhoud op de pagina',robots_unavailable:'Robotsbeleid niet bereikbaar',robots_disallowed:'Robotsbeleid staat ophalen niet toe',redirect_followed:'Doorverwijzing gevolgd',redirect_budget_or_duplicate:'Doorverwijzing niet binnen resterende limiet',timeout:'Time-out',not_html:'Geen toegankelijke HTML-pagina',too_large:'Bron te groot',request_error:'Verbindingsfout',source_unavailable:'Bron niet bereikbaar'};
           for(const d of diagnostics){
             const line=make('p','hint',(reasons[d.reason]||d.reason)+(d.httpStatus?' · HTTP '+d.httpStatus:'')+' · ');
             const link=sourceLink({sourceUrl:d.url});if(link)line.append(link);details.append(line);
@@ -467,17 +467,27 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         const checks=[];
         for(const claim of job.result?.claims||[]){
           const row=make('div','bb-review__brave-items');
+          if(claim.invalidContent===true){
+            row.append(make('p','hint','Historisch voorstel afgewezen: samenvatting bevat geen bruikbare tekst.'));
+            item.append(row);continue;
+          }
           const checked=(job.approvedIds||[]).includes(claim.id);
           const input=make('input');input.type='checkbox';input.checked=checked||(job.state==='review'&&selectedClaims.get(job.id)?.has(claim.id)===true);input.disabled=checked||job.state!=='review';
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
           row.append(label);
-          const evidence=make('p','hint',claim.sourceKind==='search_fragment'?'Voorlopig zoekfragment (originele pagina niet geverifieerd): ':claim.scope==='edition'?'Editiebron: ':'Inhoudelijke bron: ');
+          const evidence=make('p','hint',claim.sourceKind==='search_fragment'?'Voorlopig zoekfragment (originele pagina niet geverifieerd): ':claim.sourceKind==='candidate_page'?'Voorlopige webpagina (werkidentiteit door AI beoordeeld): ':claim.scope==='edition'?'Editiebron: ':'Inhoudelijke bron: ');
           const link=sourceLink(claim);if(link)evidence.append(link);
           else if(claim.sourceProvider){const names={boekenbase:'BoekenBase',bureau_isbn:'Bureau ISBN',easycb:'EasyCB',google_books:'Google Books',open_library:'Open Library',isbnbarcode:'ISBNBarcode'};evidence.append(document.createTextNode(names[claim.sourceProvider]||'ISBN-bron'));}
           else evidence.append(document.createTextNode('Bron niet beschikbaar'));
           row.append(evidence);
+          for(const extra of claim.support||[]){
+            const supporting=make('p','hint','Aanvullende '+(['search_fragment','candidate_page'].includes(extra.sourceKind)?'voorlopige ':'')+'bron: ');
+            const extraLink=sourceLink(extra);if(extraLink)supporting.append(extraLink);
+            else if(extra.sourceProvider)supporting.append(document.createTextNode(extra.sourceProvider));
+            row.append(supporting);
+          }
           if(checked)row.append(make('p','hint','Opgeslagen in de kennisdatabase'));
-          else if(job.state==='review')checks.push({input,id:claim.id,fragment:claim.sourceKind==='search_fragment'});
+          else if(job.state==='review')checks.push({input,id:claim.id,fragment:['search_fragment','candidate_page'].includes(claim.sourceKind)||(claim.support||[]).some(x=>['search_fragment','candidate_page'].includes(x.sourceKind))});
           item.append(row);
         }
         if(job.state==='review'&&checks.length){
@@ -493,7 +503,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             const claimIds=checks.filter(c=>c.input.checked).map(c=>c.id);
             if(busy||!claimIds.length)return;
             const hasFragments=checks.some(c=>c.input.checked&&c.fragment);
-            if(hasFragments&&!window.confirm('Je selectie bevat voorlopige zoekfragmenten. Heb je deze informatie onafhankelijk gecontroleerd?'))return;
+            if(hasFragments&&!window.confirm('Je selectie bevat voorlopige zoekfragmenten of door AI beoordeelde webpagina’s. Heb je de werkidentiteit en informatie onafhankelijk gecontroleerd?'))return;
             busy=true;approve.disabled=true;updateStart();
             try{
               await request(base+'/approve',{confirm:true,jobId:job.id,revision:job.reviewRevision,claimIds,...(hasFragments?{confirmFragments:true}:{})});

@@ -61,8 +61,21 @@ async function main(){
   assert.ok(all(root).some(n=>n.textContent.includes('kennis: uit')));
   assert.ok(all(root).some(n=>n.textContent.includes('Geen toegankelijke HTML-pagina')));
   assert.ok(all(root).some(n=>n.textContent.includes('Voorlopig zoekfragment')));
+  info.jobs[0].result.claims.push({id:'invalid',type:'summary',label:'Samenvatting',invalidContent:true});
+  await ui.refresh();
+  assert.ok(all(root).some(n=>n.textContent.includes('Historisch voorstel afgewezen')));
+  assert.ok(!all(root).some(n=>n.textContent.includes('Samenvatting: Samenvatting')));
   const fragmentCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');
   fragmentCheck.checked=true;await fragmentCheck.fire('change');
+  await all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan').fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/approve')).at(-1).body.confirmFragments,true);
+  info={...info,jobs:[{...job,result:{...job.result,sourceCount:2,candidatePageCount:1,
+    claims:[{...job.result.claims[0],type:'summary',label:'Een meisje leert paardrijden en doet daarna samen met een vriendin mee aan de wedstrijd.',support:[{sourceKind:'candidate_page',sourceUrl:'https://example.org/second',scope:'work'}]}]}}]};
+  await ui.refresh();
+  assert.ok(all(root).some(n=>n.textContent.includes('1 voorlopige webpagina')));
+  assert.ok(all(root).some(n=>n.textContent.includes('Aanvullende voorlopige bron')));
+  assert.ok(all(root).some(n=>n.href==='https://example.org/second'));
+  const supportingCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');supportingCheck.checked=true;await supportingCheck.fire('change');
   await all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan').fire('click');
   assert.equal(calls.filter(c=>c.url.endsWith('/approve')).at(-1).body.confirmFragments,true);
   info={...info,jobs:[{...job,state:'paused',canResume:true,resumeRevision:'resume-revision'}]};

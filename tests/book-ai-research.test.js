@@ -1,9 +1,9 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
-const {parseResearchPage,parseBookPage,discoverPages}=require('../book-brave-fetch');
+const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,readResearchCandidate}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
-const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
+const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
@@ -125,6 +125,14 @@ async function main(){
   assert.equal(compact.length,2);
   assert.ok(compact[0].text.includes('Paarden')&&compact[1].text.includes('Vriendschap'));
   assert.ok(compact.every(e=>e.hash===require('node:crypto').createHash('sha256').update(e.text).digest('hex')));
+  assert.equal(validClaimContent({type:'summary',label:'Samenvatting'}),false);
+  assert.equal(validClaimContent({type:'summary',label:'Geen samenvatting beschikbaar voor dit boek.'}),false);
+  assert.equal(validClaimContent({type:'summary',label:'Het meisje oefent samen met haar vriendin voor de dansvoorstelling.'}),true);
+  const contentDiagnostics={};
+  const emptySummary={type:'summary',label:'Samenvatting',relevance:'central',sourceId:'s1',quote:'paarden'};
+  assert.deepEqual(proposals(book,evidence,{claims:[emptySummary,...claims.claims]},contentDiagnostics),p);
+  assert.deepEqual(contentDiagnostics,{invalidContent:1});
+  assert.equal(proposals(book,evidence,{claims:[emptySummary]}),null);
   const validationCounts={};
   proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'missing'},{...claims.claims[0],quote:'niet aanwezig'}]},validationCounts);
   assert.deepEqual(validationCounts,{unknownSource:1,quoteMismatch:1});
@@ -157,10 +165,11 @@ async function main(){
     fetchImpl:async(_url,options)=>{
       const payload=JSON.parse(options.body);detailedCalls.push(payload);
       assert.match(payload.messages[0].content,/Schrijf Nederlands/);
-      assert.match(payload.messages[0].content,/summary: samenhangende samenvatting/);
+      assert.match(payload.messages[0].content,/summary: concrete samenhangende tekst/);
       assert.match(payload.messages[0].content,/character: naam en concrete handeling/);
       assert.match(payload.messages[0].content,/Max 16 relevante claims/);
-      assert.match(payload.messages[0].content,/Motief alleen bij bewijs van herhaling/);
+      assert.match(payload.messages[0].content,/Motief vereist herhaling/);
+      assert.match(payload.messages[0].content,/Non-fictie: key_fact, anecdote, approach/);
       assert.ok(payload.max_completion_tokens>2800&&payload.max_completion_tokens<=4096);
       assert.equal(payload.response_format.json_schema.strict,true);
       return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify({claims:[
@@ -242,6 +251,24 @@ async function main(){
   assert.equal(review.sourceKind,'analysis');assert.equal(review.confidence,'title_author');assert.equal(review.isbn,'');
   assert.ok(review.researchText.includes('manege'));assert.ok(!review.researchText.includes('Onverwant commentaar'));
   assert.equal(parseResearchPage(reviewHtml.replace('door Testauteur','door Andere Auteur'),targetFor(book),'https://example.org/review'),null);
+  const multiArticle='<main><article><h1>Boekverslag Testboek door Testauteur</h1><p>Een meisje gaat naar de manege en leert daar paardrijden. Zij oefent met haar vriendin en geniet van de lessen.</p></article><article><h2>Een ander boek</h2><p>FOREIGN_ARTICLE gaat over een jongen op een ruimteschip en mag niet aan het eerste boek worden gekoppeld.</p></article></main>';
+  const scoped=parseResearchPage(multiArticle,targetFor(book),'https://example.org/multi-article');
+  assert.ok(scoped?.researchText.includes('manege'));
+  assert.ok(!scoped.researchText.includes('FOREIGN_ARTICLE'));
+  const nestedArticle=multiArticle.replace('<p>Een meisje','<article><p>Een meisje').replace('de lessen.</p>','de lessen.</p></article>');
+  // Generic research remains available when the strict article scope is
+  // insufficient; it cannot be promoted to edition evidence.
+  assert.equal(parseResearchPage(nestedArticle,targetFor(book),'https://example.org/nested'),null);
+  assert.equal(readResearchCandidate(nestedArticle,'https://example.org/nested')?.confidence,'candidate');
+  const counted=parseResearchPage(reviewHtml.replace('Reacties</h2>','<span>Reacties</span> (12)</h2>'),targetFor(book),'https://example.org/count');
+  assert.ok(counted?.researchText.includes('manege'));assert.ok(!counted.researchText.includes('Onverwant commentaar'));
+  const sidebar='<h1>Boekverslag Ander boek door Testauteur</h1><article><p>Dit andere boek heeft een lange inhoudelijke beschrijving. Deze tekst mag nooit aan het aangevraagde boek worden gekoppeld.</p></article><aside><h2>Recensie Testboek door Testauteur</h2></aside>';
+  assert.equal(parseResearchPage(sidebar,targetFor(book),'https://example.org/related'),null);
+  const unrelatedFirst='<article><h1>Boekverslag Ander boek door Testauteur</h1><p>Dit is de inhoud van een ander boek. Deze beschrijving mag niet aan een gerelateerde link worden gekoppeld.</p></article><h2>Recensie Testboek door Testauteur</h2>';
+  assert.equal(parseResearchPage(unrelatedFirst,targetFor(book),'https://example.org/other-article'),null);
+  const inside='<article><h1>Boekverslag Testboek door Testauteur</h1><p>Een meisje gaat naar de manege en leert daar paardrijden. Ze heeft plezier met haar vriendin en geniet van de lessen.</p><h2>Reacties (12)</h2><p>Onverwant commentaar</p></article>';
+  assert.ok(parseResearchPage(inside,targetFor(book),'https://example.org/inside')?.researchText.includes('manege'));
+  assert.ok(!parseResearchPage(inside,targetFor(book),'https://example.org/inside').researchText.includes('Onverwant commentaar'));
   assert.equal(parseResearchPage(reviewHtml.replace('Testboek door','Testboek 2 door'),targetFor(book),'https://example.org/review'),null);
   assert.equal(parseBookPage(reviewHtml,targetFor(book),'https://example.org/review'),null);
   const wrongAuthor='<script type="application/ld+json">'+JSON.stringify({"@type":"Book",name:book.title,author:{name:'Andere Auteur'},isbn:book.metadataIsbn,description:'Dit boek heeft een beschrijving.'})+'</script>';
@@ -259,6 +286,35 @@ async function main(){
   assert.equal(parseResearchPage(decoratedHtml.replace('Katja Reider','Andere Auteur'),ballet,'https://example.org/ballet'),null);
   assert.equal(parseResearchPage(decoratedHtml.replace(' 7+',' 2'),ballet,'https://example.org/ballet'),null);
   assert.equal(parseResearchPage(decoratedHtml.replace('9789044727524','9789048846757'),ballet,'https://example.org/ballet'),null);
+  // Synthetic HTML reproduces the visible heading/author structures of
+  // the failed production sources; no actual source text is archived here.
+  const pizza={title:'Pizzamaffia',author:'Khalid Boudou',isbn:'9789048849468'};
+  const pizzaPage='<h1>Boekverslag Nederlands Pizzamaffia door Khalid Boudou (1e klas vwo)</h1><article><p>Een jongen werkt met zijn neef in een pizzeria. Na een ruzie ontstaat een tweede restaurant en de familie raakt verdeeld.</p></article>';
+  assert.equal(parseResearchPage(pizzaPage,pizza,'https://example.org/verslag/1')?.scope,undefined);
+  assert.equal(parseResearchPage(pizzaPage,pizza,'https://example.org/verslag/1')?.sourceKind,'analysis');
+  assert.equal(parseResearchPage(pizzaPage.replace('Khalid Boudou','Andere Auteur'),pizza,'https://example.org/verslag/1'),null);
+  assert.equal(parseResearchPage(pizzaPage.replace('Pizzamaffia door','Pizzamaffia 2 door'),pizza,'https://example.org/verslag/1'),null);
+  const matilda={title:'Matilda',author:'Roald Dahl',isbn:'9780141311364'};
+  const wiki='<h1>Matilda (novel)</h1><table><tr><th>Author</th><td>Roald Dahl</td></tr><tr><th>Pages</th><td>240</td></tr></table><h2>Plot</h2><p>A clever child is misunderstood at home. At school she finds a supportive teacher and confronts a cruel headmistress.</p><h2>Adaptations</h2><p>Do not use the film details here.</p>';
+  const novel=parseResearchPage(wiki,matilda,'https://en.wikipedia.org/wiki/Matilda_(novel)');
+  assert.equal(novel?.sourceKind,'analysis');assert.equal(novel.isbn,'');assert.equal(novel.pageCount,undefined);
+  assert.ok(novel.researchText.includes('supportive teacher')&&!novel.researchText.includes('film details'));
+  assert.equal(parseResearchPage(wiki.replace('(novel)','(film)'),matilda,'https://example.org/film'),null);
+  assert.equal(parseResearchPage(wiki.replace('Roald Dahl','Another Author'),matilda,'https://example.org/wrong'),null);
+  const reasons=[];
+  assert.equal(parseResearchPage(wiki.replace(/<p>A clever child[\s\S]*?<\/p>/,''),matilda,'https://example.org/empty',r=>reasons.push(r)),null);
+  assert.ok(reasons.includes('no_research_content'));
+  const nijhuis={title:'Bas Nijhuis. Niet zeiken, voetballen!',author:'Eddy Ley, van der',isbn:'9789048846757'};
+  const official='<h1>Het Boek</h1><h3>Het Boek van Bas Nijhuis:</h3><h1>Niet zeiken, voetballen!</h1><h3>Geschreven door Eddy van der Ley</h3><p>Een scheidsrechter vertelt in anekdotes over zijn werk, omgang met spelers, internationale wedstrijden en humor in de sport.</p><h3>Bestellen</h3><p>Niet overnemen.</p>';
+  const sports=parseResearchPage(official,nijhuis,'https://example.org/het-boek');
+  assert.equal(sports?.sourceKind,'analysis');assert.ok(sports.researchText.includes('anekdotes'));
+  assert.equal(parseResearchPage(official.replace('Eddy van der Ley','Andere Auteur'),nijhuis,'https://example.org/het-boek'),null);
+  const otherEdition='<script type="application/ld+json">'+JSON.stringify({'@type':'Book',name:'Matilda',author:{name:'Roald Dahl'},isbn:'9789026135187',numberOfPages:999,description:'Een slim meisje voelt zich thuis onbegrepen. Op school ontdekt ze dat haar juf haar helpt om haar talenten te ontwikkelen.'})+'</script>';
+  const work=parseResearchPage(otherEdition,matilda,'https://example.org/other-edition');
+  assert.equal(work?.isbn,'');assert.equal(work?.pageCount,undefined);assert.equal(work?.confidence,'title_author');
+  const ranked=rankResearchCandidates([{title:'Pizzamaffia',url:'https://www.marktplaats.nl/l/boeken',snippets:[pizza.isbn]},
+    {title:'Boekverslag Nederlands Pizzamaffia door Khalid Boudou (1e klas vwo)',url:'https://www.scholieren.com/verslag/1',snippets:[]}],pizza);
+  assert.equal(ranked[0].url,'https://www.scholieren.com/verslag/1');
   const fetched=[];
   const target=targetFor(book);
   const attemptBudget={remaining:1,visited:new Set(),robots:new Map()};
@@ -289,7 +345,7 @@ async function main(){
       if(task.input.includes('"available"'))return {ok:true,value:task.validate({intent:'characters'})};
       return {ok:true,value:task.validate(claims),provider:'mock'};
     }}});
-  assert.deepEqual(intents,['isbn','characters']);assert.equal(outcome.ok,true);
+  assert.deepEqual(intents,['description','characters']);assert.equal(outcome.ok,true);
   assert.equal(outcome.claims[0].conceptId,'horses');assert.equal(outcome.sourceCount,1);
   assert.ok(!JSON.stringify(outcome).includes('verzonnen informatie'));
   const metrics=[{provider:'groq',status:'invalid_schema',reportedTokens:200}];
@@ -307,10 +363,15 @@ async function main(){
     onCheckpoint:async x=>{assert.ok(!JSON.stringify(x).includes('manege'));return true;},
     coordinator:{ask:async task=>{
       const sources=JSON.parse(task.input).sources;
-      assert.equal(sources.length,1);assert.equal(sources[0].sourceKind,'search_fragment');
-      return {ok:true,value:task.validate({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+      assert.equal(sources.length,2);assert.ok(sources.every(s=>s.sourceKind==='search_fragment'));
+      const relevant=sources.find(s=>s.text.includes('manege')),unrelated=sources.find(s=>s!==relevant);
+      const assessments=[{sourceId:relevant.id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'},
+        {sourceId:unrelated.id,match:'other_work',quality:'unusable',identityQuote:''}];
+      return {ok:true,value:task.validate({assessments,claims:[
+        {type:'subject',label:'Paarden',relevance:'present',sourceId:relevant.id,quote:'over paarden'},
+        {type:'subject',label:'Ander verhaal',relevance:'present',sourceId:unrelated.id,quote:'heel ander verhaal'}]})};
     }}});
-  assert.equal(fragmentResult.fragmentSourceCount,1);
+  assert.equal(fragmentResult.fragmentSourceCount,2);assert.equal(fragmentResult.claims.length,1);
   assert.equal(fragmentResult.claims[0].scope,'work');
   assert.equal(fragmentResult.claims[0].sourceKind,'search_fragment');
   assert.ok(!JSON.stringify(fragmentResult).includes('manege'));
@@ -331,11 +392,87 @@ async function main(){
       const sources=JSON.parse(task.input).sources;
       assert.equal(sources.length,1);
       assert.equal(sources[0].sourceKind,'search_fragment');
-      return {ok:true,value:task.validate({claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+      return {ok:true,value:task.validate({assessments:[{sourceId:sources[0].id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'}],claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
     }}});
   assert.equal(searchCount,2);assert.deepEqual(pageReads,[repeatedUrl]);
   assert.equal(repeatedExcerpt.ok,true);assert.equal(repeatedExcerpt.fragmentSourceCount,1);
   assert.equal(repeatedExcerpt.claims[0].conceptId,'horses');
+  // A page whose real title and author are ordinary divs (not H1 or
+  // schema.org) and whose search result has a generic heading must be
+  // read and evaluated by AI. A second source can add actual story detail.
+  const oddUrl='https://example.org/article/odd',snippetUrl='https://example.net/info',foreignUrl='https://example.org/other-work';
+  const oddHtml='<html><title>Leestips deze week</title><body><main><div>Testboek — Testauteur</div><div>Een meisje bezoekt met haar vriendin de manege en leert daar paardrijden. Ze oefenen voor een wedstrijd en helpen elkaar.</div><h2>Reacties (12)</h2><p>PRIVE_COMMENTAAR andere gebeurtenissen.</p></main></body></html>';
+  assert.equal(parseResearchPage(oddHtml,target,oddUrl),null);
+  const mixedLayout='<html><head><title>Boekenblog</title></head><body><main><div><span>Matilda</span> — <span>Roald Dahl</span></div><p>Een slim meisje voelt zich thuis onbegrepen. Op school ontmoet zij een vriendelijke lerares die haar talenten ziet en haar helpt. Zij verzet zich tegen een strenge directrice en ontdekt dat zij bijzondere krachten bezit.</p><div class="comments"><p>FOREIGN_COMMENT</p></div></main></body></html>';
+  const mixed=readResearchCandidate(mixedLayout,'https://example.org/mixed-layout');
+  assert.equal(mixed?.confidence,'candidate');
+  assert.ok(mixed.researchText.includes('Matilda'));
+  assert.ok(mixed.researchText.includes('Roald Dahl'));
+  assert.ok(mixed.researchText.includes('vriendelijke lerares'));
+  assert.ok(!mixed.researchText.includes('FOREIGN_COMMENT'));
+  const generic=readResearchCandidate(oddHtml,oddUrl);
+  assert.equal(generic?.confidence,'candidate');assert.equal(generic?.sourceKind,'candidate_page');
+  assert.ok(generic.researchText.includes('manege')&&generic.researchText.includes('Testauteur'));
+  assert.ok(!generic.researchText.includes('PRIVE_COMMENTAAR'));
+  assert.equal(pageMatchesTarget(target,{...generic,title:book.title,author:book.author,isbn:book.metadataIsbn,confidence:'isbn'}),false);
+  const foreignHtml='<main><h1>Een ander boek</h1><p>Een andere auteur schrijft een boek over voetbalwedstrijden en sporters. Dit is niet het aangevraagde werk en mag niet worden gebruikt.</p></main>';
+  const safeReads=[],candidateChecks=[],oneAnalysisDb={},oneAnalysisCalls=[];
+  const oneAnalysis=createCoordinator({providers:[{...smallCfg,models:['openai/gpt-oss-120b']}],commit:async fn=>fn(oneAnalysisDb),now:()=>time,
+    fetchImpl:async(_url,options)=>{
+      const payload=JSON.parse(options.body);oneAnalysisCalls.push(payload);
+      const sources=JSON.parse(payload.messages[1].content).sources;
+      assert.ok(payload.response_format.json_schema.schema.properties.assessments);
+      const actual=sources.find(x=>x.text.includes('manege')),fragment=sources.find(x=>x.text.includes('vriendin wint'));
+      const foreign=sources.find(x=>x.text.includes('voetbalwedstrijden'));
+      assert.ok(actual&&fragment&&foreign);
+      assert.equal(actual.sourceKind,'candidate_page');assert.equal(fragment.sourceKind,'search_fragment');
+      assert.ok(!JSON.stringify(sources).includes('PRIVE_COMMENTAAR'));
+      return new Response(JSON.stringify({usage:{total_tokens:1300},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
+        assessments:[
+          {sourceId:actual.id,match:'same_work',quality:'substantive',identityQuote:'Testboek — Testauteur'},
+          {sourceId:fragment.id,match:'same_work',quality:'limited',identityQuote:'Testboek van Testauteur'},
+          {sourceId:foreign.id,match:'other_work',quality:'unusable',identityQuote:''}],
+        claims:[
+          {type:'summary',label:'Een meisje leert paardrijden met haar vriendin en oefent voor een wedstrijd. Haar vriendin wint uiteindelijk de wedstrijd.',relevance:'central',sourceId:actual.id,quote:'Een meisje bezoekt met haar vriendin de manege en leert daar paardrijden. Ze oefenen voor een wedstrijd',support:[{sourceId:fragment.id,quote:'haar vriendin wint uiteindelijk de wedstrijd'}]},
+          {type:'subject',label:'Voetbal',relevance:'central',sourceId:foreign.id,quote:'voetbalwedstrijden',support:[]},
+          {type:'summary',label:'Dit is een verzonnen samenvatting met een ongeldig aanvullend broncitaat.',relevance:'central',sourceId:actual.id,quote:'manege',support:[{sourceId:fragment.id,quote:'NIET IN BRON'}]}
+        ]
+      })}}]}));
+    }});
+  const broad=await researchBook({book,maxQueries:1,maxPages:2,maxInputBytes:3800,
+    searcher:{search:async(_target,intent)=>{
+      assert.equal(intent,'description');
+      return {ok:true,provider:'tavily',pages:[
+        {title:'Leestips deze week',url:oddUrl,snippets:[]},
+        {title:'Een ander boek',url:foreignUrl,snippets:[]},
+        {title:'Testboek van Testauteur',url:snippetUrl,snippets:['In Testboek van Testauteur komt de wedstrijd terug: haar vriendin wint uiteindelijk de wedstrijd. De meisjes vieren dit samen.']}
+      ]};
+    }},
+    readPages:async(input,target,options)=>discoverPages({pages:input.pages.filter(p=>p.url!==snippetUrl)},target,{...options,fetchPage:async url=>{
+      safeReads.push(url);
+      if(url.endsWith('/robots.txt'))return {status:404,body:''};
+      return {status:200,body:url===oddUrl?oddHtml:foreignHtml,finalUrl:url};
+    }}),
+    onCheckpoint:async x=>{candidateChecks.push(x);assert.ok(!JSON.stringify(x).includes('manege'));return true;},coordinator:oneAnalysis});
+  assert.equal(broad.ok,true);assert.equal(broad.claims.length,1);assert.equal(broad.claims[0].type,'summary');
+  assert.equal(broad.claims[0].support.length,1);assert.equal(broad.claims[0].scope,'work');
+  assert.equal(needsIndependentReview(broad.claims[0]),true);
+  assert.equal(broad.candidatePageCount,2);assert.equal(broad.fragmentSourceCount,1);
+  assert.ok(broad.sourceDiagnostics.some(x=>x.reason==='candidate_for_ai'));
+  assert.equal(broad.analysisMetrics[0].validationCounts.candidateOtherWork,1);
+  assert.equal(broad.analysisMetrics[0].validationCounts.invalidSupport,1);
+  assert.equal(broad.analysisMetrics[0].validationCounts.candidateClaimRejected,1);
+  assert.equal(oneAnalysisCalls.length,1);assert.ok(broad.analysisMetrics[0].reservedTokens<=8000);
+  assert.equal(safeReads.filter(x=>!x.endsWith('/robots.txt')).length,2);
+  assert.ok(candidateChecks.at(-1).candidateUrls.includes(oddUrl));
+  assert.ok(!JSON.stringify(broad).includes('Ze oefenen voor een wedstrijd'));
+  const provisional=prepareEvidence(book,[generic]);
+  const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
+  assert.equal(proposals(book,provisional,unassessed),null);
+  assert.equal(proposals(book,provisional,{...unassessed,assessments:[{sourceId:'s1',match:'same_work',quality:'substantive',identityQuote:'verzonnen identiteit'}]}),null);
+  assert.equal(proposals(book,provisional,{...unassessed,assessments:[{sourceId:'s1',match:'uncertain',quality:'limited',identityQuote:'Testboek'}]}),null);
+  const strictComment=wiki.replace('<h2>Plot</h2>','<p>A clever child makes a friend at school and learns to use her talents to help a teacher in need.</p><h2>Reacties (12)</h2><h3>Samenvatting</h3>').replace('A clever child is misunderstood at home. At school she finds a supportive teacher and confronts a cruel headmistress.','FOREIGN_COMMENT unrelated reader response that should never be part of the book.');
+  assert.ok(!parseResearchPage(strictComment,matilda,'https://example.org/comment')?.researchText.includes('FOREIGN_COMMENT'));
   const visitedQueries=[],shares=[],attemptedPages=[];
   const allocation=await researchBook({book,maxQueries:2,maxPages:4,cachedSources:[page],
     searcher:{search:async(_target,intent)=>{visitedQueries.push(intent);return {ok:true,provider:'tavily',pages:[1,2,3,4].map(n=>({title:book.title,url:'https://example.org/'+intent+'/'+n,snippets:[]}))};}},
