@@ -5,6 +5,10 @@ const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,read
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
 const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
+const compactResponse=({assessments,claims})=>({
+  a:assessments.map(a=>[a.sourceId,a.match,a.quality,a.identityQuote]),
+  c:claims.map(c=>[c.type,c.relevance,c.label,[[c.sourceId,c.quote],...(c.support||[]).map(s=>[s.sourceId,s.quote])]])
+});
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
   const c=config();
@@ -84,6 +88,7 @@ async function main(){
   assert.equal(failedModel.metrics[0].httpStatus,400);
   assert.equal(failedModel.metrics[0].errorCode,'json_validate_failed');
   assert.equal(failedModel.metrics[0].errorType,'invalid_request_error');
+  assert.equal(failedModel.metrics[0].validationCounts.failedGenerationNotJson,1);
   assert.ok(!JSON.stringify(failedModel).includes('PRIVATE_'));
   const truncatedDb={};
   const truncated=await createCoordinator({providers:[c],commit:async fn=>fn(truncatedDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({usage:{total_tokens:250,completion_tokens:200,completion_tokens_details:{reasoning_tokens:170}},choices:[{finish_reason:'length',message:{content:'{"ok":true'}}]}))}).ask(task);
@@ -367,9 +372,9 @@ async function main(){
       const relevant=sources.find(s=>s.text.includes('manege')),unrelated=sources.find(s=>s!==relevant);
       const assessments=[{sourceId:relevant.id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'},
         {sourceId:unrelated.id,match:'other_work',quality:'unusable',identityQuote:''}];
-      return {ok:true,value:task.validate({assessments,claims:[
+      return {ok:true,value:task.validate(compactResponse({assessments,claims:[
         {type:'subject',label:'Paarden',relevance:'present',sourceId:relevant.id,quote:'over paarden'},
-        {type:'subject',label:'Ander verhaal',relevance:'present',sourceId:unrelated.id,quote:'heel ander verhaal'}]})};
+        {type:'subject',label:'Ander verhaal',relevance:'present',sourceId:unrelated.id,quote:'heel ander verhaal'}]}))};
     }}});
   assert.equal(fragmentResult.fragmentSourceCount,2);assert.equal(fragmentResult.claims.length,1);
   assert.equal(fragmentResult.claims[0].scope,'work');
@@ -392,7 +397,7 @@ async function main(){
       const sources=JSON.parse(task.input).sources;
       assert.equal(sources.length,1);
       assert.equal(sources[0].sourceKind,'search_fragment');
-      return {ok:true,value:task.validate({assessments:[{sourceId:sources[0].id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'}],claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]})};
+      return {ok:true,value:task.validate(compactResponse({assessments:[{sourceId:sources[0].id,match:'same_work',quality:'substantive',identityQuote:'Testauteur schrijft in Testboek'}],claims:[{type:'subject',label:'Paarden',relevance:'present',sourceId:sources[0].id,quote:'over paarden'}]}))};
     }}});
   assert.equal(searchCount,2);assert.deepEqual(pageReads,[repeatedUrl]);
   assert.equal(repeatedExcerpt.ok,true);assert.equal(repeatedExcerpt.fragmentSourceCount,1);
@@ -421,13 +426,14 @@ async function main(){
     fetchImpl:async(_url,options)=>{
       const payload=JSON.parse(options.body);oneAnalysisCalls.push(payload);
       const sources=JSON.parse(payload.messages[1].content).sources;
-      assert.ok(payload.response_format.json_schema.schema.properties.assessments);
+      assert.deepEqual(payload.response_format,{type:'json_object'});
+      assert.ok(payload.max_completion_tokens>=2800);
       const actual=sources.find(x=>x.text.includes('manege')),fragment=sources.find(x=>x.text.includes('vriendin wint'));
       const foreign=sources.find(x=>x.text.includes('voetbalwedstrijden'));
       assert.ok(actual&&fragment&&foreign);
       assert.equal(actual.sourceKind,'candidate_page');assert.equal(fragment.sourceKind,'search_fragment');
       assert.ok(!JSON.stringify(sources).includes('PRIVE_COMMENTAAR'));
-      return new Response(JSON.stringify({usage:{total_tokens:1300},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
+      return new Response(JSON.stringify({usage:{total_tokens:1300},choices:[{finish_reason:'stop',message:{content:JSON.stringify(compactResponse({
         assessments:[
           {sourceId:actual.id,match:'same_work',quality:'substantive',identityQuote:'Testboek — Testauteur'},
           {sourceId:fragment.id,match:'same_work',quality:'limited',identityQuote:'Testboek van Testauteur'},
@@ -437,7 +443,7 @@ async function main(){
           {type:'subject',label:'Voetbal',relevance:'central',sourceId:foreign.id,quote:'voetbalwedstrijden',support:[]},
           {type:'summary',label:'Dit is een verzonnen samenvatting met een ongeldig aanvullend broncitaat.',relevance:'central',sourceId:actual.id,quote:'manege',support:[{sourceId:fragment.id,quote:'NIET IN BRON'}]}
         ]
-      })}}]}));
+      }))}}]}));
     }});
   const broad=await researchBook({book,maxQueries:1,maxPages:2,maxInputBytes:3800,
     searcher:{search:async(_target,intent)=>{
@@ -466,6 +472,63 @@ async function main(){
   assert.equal(safeReads.filter(x=>!x.endsWith('/robots.txt')).length,2);
   assert.ok(candidateChecks.at(-1).candidateUrls.includes(oddUrl));
   assert.ok(!JSON.stringify(broad).includes('Ze oefenen voor een wedstrijd'));
+  // Reproduce the protocol-10 production shape: six distinct, long
+  // sources and one request, including an unrelated sequel. The response
+  // is mocked, but the actual request contract and durable reservation are not.
+  const sixPages=Array.from({length:6},(_,i)=>({
+    confidence:'candidate',sourceKind:i<2?'candidate_page':'search_fragment',
+    ...(i<2?{}:{searchProvider:'tavily'}),
+    sourceUrl:'https://example.org/research/'+i,
+    researchText:(i===5?'Testboek 2 — Testauteur. Het vervolg gaat over voetbal.':
+      'Testboek — Testauteur. Bron '+i+': '+['Lilly bezoekt de manege met haar vriendin.','De vriendinnen oefenen voor een wedstrijd.','De vriendin wint de wedstrijd.','Het verhaal speelt zich af op de manege.','De meisjes helpen elkaar tijdens de lessen.'][i])
+      +' '+('Aanvullende informatie met accenten en "aanhalingstekens". '.repeat(60))
+  }));
+  const sixDb={},sixCalls=[];
+  const sixResult=await analyzeBook({book,pages:sixPages,maxInputBytes:3800,
+    coordinator:createCoordinator({providers:[{...smallCfg,models:['openai/gpt-oss-120b']}],commit:async fn=>fn(sixDb),now:()=>time,
+      fetchImpl:async(_url,options)=>{
+        const payload=JSON.parse(options.body),input=JSON.parse(payload.messages[1].content),sources=input.sources;
+        sixCalls.push(payload);
+        assert.equal(sources.length,6);
+        assert.ok(sources.every(src=>src.text.includes('Testauteur')));
+        assert.deepEqual(payload.response_format,{type:'json_object'});
+        assert.ok(payload.max_completion_tokens>=2800&&payload.max_completion_tokens<=4096);
+        assert.ok(Buffer.byteLength(payload.messages[1].content,'utf8')<=3800);
+        const ids=sources.map(src=>src.id);
+        const answer={a:ids.map((id,i)=>[id,i===5?'other_work':'same_work',i===5?'unusable':'substantive',i===5?'Testboek 2':'Testboek — Testauteur']),
+          c:[
+            ['summary','central','Lilly bezoekt met haar vriendin de manege. Ze oefenen voor een wedstrijd die haar vriendin wint.',[[ids[0],'Lilly bezoekt de manege met haar vriendin.'],[ids[1],'De vriendinnen oefenen voor een wedstrijd.'],[ids[2],'De vriendin wint de wedstrijd.']]],
+            ['character','central','Lilly bezoekt de manege.',[[ids[0],'Lilly bezoekt de manege']]],
+            ['subject','important','Paarden',[[ids[0],'manege']]],
+            ['setting','present','De manege',[[ids[3],'Het verhaal speelt zich af op de manege.']]],
+            ['theme','important','Vriendschap',[[ids[4],'De meisjes helpen elkaar tijdens de lessen.']]],
+            ['subject','central','Voetbal',[[ids[5],'voetbal']]],
+            ['summary','central','Samenvatting',[[ids[0],'manege']]],
+            ['subject','present','Onbekend',[[ids[0],'VERZONNEN CITAAT']]],
+            ['malformed']
+          ]};
+        return new Response(JSON.stringify({usage:{total_tokens:2400,completion_tokens:1000,completion_tokens_details:{reasoning_tokens:80}},choices:[{finish_reason:'stop',message:{content:JSON.stringify(answer)}}]}));
+      }})
+  });
+  assert.equal(sixResult.ok,true);assert.equal(sixCalls.length,1);
+  assert.equal(sixResult.value.length,5);
+  assert.equal(sixResult.value.find(x=>x.type==='summary').support.length,2);
+  assert.equal(needsIndependentReview(sixResult.value[0]),true);
+  assert.equal(sixResult.metrics[0].validationCounts.candidateOtherWork,1);
+  assert.equal(sixResult.metrics[0].validationCounts.candidateClaimRejected,1);
+  assert.equal(sixResult.metrics[0].validationCounts.invalidContent,1);
+  assert.equal(sixResult.metrics[0].validationCounts.quoteMismatch,1);
+  assert.equal(sixResult.metrics[0].validationCounts.invalidFields,1);
+  assert.ok(sixResult.metrics[0].reservedTokens<=8000);
+  assert.equal(sixDb.aiResearchQuota.groq.day.requests,1);
+  assert.equal(sixResult.metrics[0].responseFormat,'json_object');
+  assert.ok(!JSON.stringify(sixResult).includes('Aanvullende informatie'));
+  // An incomplete compact envelope is not a successful empty result.
+  const malformed=await analyzeBook({book,pages:sixPages,maxInputBytes:3800,coordinator:{ask:async task=>{
+    const diagnostics={};assert.equal(task.validate({a:[]},diagnostics),null);assert.equal(diagnostics.invalidEnvelope,1);
+    return {ok:false,status:'invalid_schema'};
+  }}});
+  assert.equal(malformed.ok,false);
   const provisional=prepareEvidence(book,[generic]);
   const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
   assert.equal(proposals(book,provisional,unassessed),null);

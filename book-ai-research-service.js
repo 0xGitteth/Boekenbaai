@@ -12,7 +12,7 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
-const BENCHMARK_VERSION=10;
+const BENCHMARK_VERSION=11;
 const BENCHMARK_INPUT_BYTES=3800;
 const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
