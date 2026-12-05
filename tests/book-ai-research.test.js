@@ -251,6 +251,15 @@ async function main(){
   assert.equal(review.sourceKind,'analysis');assert.equal(review.confidence,'title_author');assert.equal(review.isbn,'');
   assert.ok(review.researchText.includes('manege'));assert.ok(!review.researchText.includes('Onverwant commentaar'));
   assert.equal(parseResearchPage(reviewHtml.replace('door Testauteur','door Andere Auteur'),targetFor(book),'https://example.org/review'),null);
+  const counted=parseResearchPage(reviewHtml.replace('Reacties</h2>','<span>Reacties</span> (12)</h2>'),targetFor(book),'https://example.org/count');
+  assert.ok(counted?.researchText.includes('manege'));assert.ok(!counted.researchText.includes('Onverwant commentaar'));
+  const sidebar='<h1>Boekverslag Ander boek door Testauteur</h1><article><p>Dit andere boek heeft een lange inhoudelijke beschrijving. Deze tekst mag nooit aan het aangevraagde boek worden gekoppeld.</p></article><aside><h2>Recensie Testboek door Testauteur</h2></aside>';
+  assert.equal(parseResearchPage(sidebar,targetFor(book),'https://example.org/related'),null);
+  const unrelatedFirst='<article><h1>Boekverslag Ander boek door Testauteur</h1><p>Dit is de inhoud van een ander boek. Deze beschrijving mag niet aan een gerelateerde link worden gekoppeld.</p></article><h2>Recensie Testboek door Testauteur</h2>';
+  assert.equal(parseResearchPage(unrelatedFirst,targetFor(book),'https://example.org/other-article'),null);
+  const inside='<article><h1>Boekverslag Testboek door Testauteur</h1><p>Een meisje gaat naar de manege en leert daar paardrijden. Ze heeft plezier met haar vriendin en geniet van de lessen.</p><h2>Reacties (12)</h2><p>Onverwant commentaar</p></article>';
+  assert.ok(parseResearchPage(inside,targetFor(book),'https://example.org/inside')?.researchText.includes('manege'));
+  assert.ok(!parseResearchPage(inside,targetFor(book),'https://example.org/inside').researchText.includes('Onverwant commentaar'));
   assert.equal(parseResearchPage(reviewHtml.replace('Testboek door','Testboek 2 door'),targetFor(book),'https://example.org/review'),null);
   assert.equal(parseBookPage(reviewHtml,targetFor(book),'https://example.org/review'),null);
   const wrongAuthor='<script type="application/ld+json">'+JSON.stringify({"@type":"Book",name:book.title,author:{name:'Andere Auteur'},isbn:book.metadataIsbn,description:'Dit boek heeft een beschrijving.'})+'</script>';
