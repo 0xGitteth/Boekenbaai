@@ -1,9 +1,9 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
-const {parseResearchPage,parseBookPage,discoverPages}=require('../book-brave-fetch');
+const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
-const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,proposals,analyzeBook}=require('../book-research-knowledge');
+const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
@@ -125,6 +125,14 @@ async function main(){
   assert.equal(compact.length,2);
   assert.ok(compact[0].text.includes('Paarden')&&compact[1].text.includes('Vriendschap'));
   assert.ok(compact.every(e=>e.hash===require('node:crypto').createHash('sha256').update(e.text).digest('hex')));
+  assert.equal(validClaimContent({type:'summary',label:'Samenvatting'}),false);
+  assert.equal(validClaimContent({type:'summary',label:'Geen samenvatting beschikbaar voor dit boek.'}),false);
+  assert.equal(validClaimContent({type:'summary',label:'Het meisje oefent samen met haar vriendin voor de dansvoorstelling.'}),true);
+  const contentDiagnostics={};
+  const emptySummary={type:'summary',label:'Samenvatting',relevance:'central',sourceId:'s1',quote:'paarden'};
+  assert.deepEqual(proposals(book,evidence,{claims:[emptySummary,...claims.claims]},contentDiagnostics),p);
+  assert.deepEqual(contentDiagnostics,{invalidContent:1});
+  assert.equal(proposals(book,evidence,{claims:[emptySummary]}),null);
   const validationCounts={};
   proposals(book,evidence,{claims:[{...claims.claims[0],sourceId:'missing'},{...claims.claims[0],quote:'niet aanwezig'}]},validationCounts);
   assert.deepEqual(validationCounts,{unknownSource:1,quoteMismatch:1});
@@ -157,10 +165,11 @@ async function main(){
     fetchImpl:async(_url,options)=>{
       const payload=JSON.parse(options.body);detailedCalls.push(payload);
       assert.match(payload.messages[0].content,/Schrijf Nederlands/);
-      assert.match(payload.messages[0].content,/summary: samenhangende samenvatting/);
+      assert.match(payload.messages[0].content,/summary: concrete samenhangende tekst/);
       assert.match(payload.messages[0].content,/character: naam en concrete handeling/);
       assert.match(payload.messages[0].content,/Max 16 relevante claims/);
-      assert.match(payload.messages[0].content,/Motief alleen bij bewijs van herhaling/);
+      assert.match(payload.messages[0].content,/Motief vereist herhaling/);
+      assert.match(payload.messages[0].content,/Non-fictie: key_fact, anecdote, approach/);
       assert.ok(payload.max_completion_tokens>2800&&payload.max_completion_tokens<=4096);
       assert.equal(payload.response_format.json_schema.strict,true);
       return new Response(JSON.stringify({usage:{total_tokens:1000},choices:[{message:{content:JSON.stringify({claims:[
@@ -259,6 +268,35 @@ async function main(){
   assert.equal(parseResearchPage(decoratedHtml.replace('Katja Reider','Andere Auteur'),ballet,'https://example.org/ballet'),null);
   assert.equal(parseResearchPage(decoratedHtml.replace(' 7+',' 2'),ballet,'https://example.org/ballet'),null);
   assert.equal(parseResearchPage(decoratedHtml.replace('9789044727524','9789048846757'),ballet,'https://example.org/ballet'),null);
+  // Synthetic HTML reproduces the visible heading/author structures of
+  // the failed production sources; no actual source text is archived here.
+  const pizza={title:'Pizzamaffia',author:'Khalid Boudou',isbn:'9789048849468'};
+  const pizzaPage='<h1>Boekverslag Nederlands Pizzamaffia door Khalid Boudou (1e klas vwo)</h1><article><p>Een jongen werkt met zijn neef in een pizzeria. Na een ruzie ontstaat een tweede restaurant en de familie raakt verdeeld.</p></article>';
+  assert.equal(parseResearchPage(pizzaPage,pizza,'https://example.org/verslag/1')?.scope,undefined);
+  assert.equal(parseResearchPage(pizzaPage,pizza,'https://example.org/verslag/1')?.sourceKind,'analysis');
+  assert.equal(parseResearchPage(pizzaPage.replace('Khalid Boudou','Andere Auteur'),pizza,'https://example.org/verslag/1'),null);
+  assert.equal(parseResearchPage(pizzaPage.replace('Pizzamaffia door','Pizzamaffia 2 door'),pizza,'https://example.org/verslag/1'),null);
+  const matilda={title:'Matilda',author:'Roald Dahl',isbn:'9780141311364'};
+  const wiki='<h1>Matilda (novel)</h1><table><tr><th>Author</th><td>Roald Dahl</td></tr><tr><th>Pages</th><td>240</td></tr></table><h2>Plot</h2><p>A clever child is misunderstood at home. At school she finds a supportive teacher and confronts a cruel headmistress.</p><h2>Adaptations</h2><p>Do not use the film details here.</p>';
+  const novel=parseResearchPage(wiki,matilda,'https://en.wikipedia.org/wiki/Matilda_(novel)');
+  assert.equal(novel?.sourceKind,'analysis');assert.equal(novel.isbn,'');assert.equal(novel.pageCount,undefined);
+  assert.ok(novel.researchText.includes('supportive teacher')&&!novel.researchText.includes('film details'));
+  assert.equal(parseResearchPage(wiki.replace('(novel)','(film)'),matilda,'https://example.org/film'),null);
+  assert.equal(parseResearchPage(wiki.replace('Roald Dahl','Another Author'),matilda,'https://example.org/wrong'),null);
+  const reasons=[];
+  assert.equal(parseResearchPage(wiki.replace(/<p>A clever child[\s\S]*?<\/p>/,''),matilda,'https://example.org/empty',r=>reasons.push(r)),null);
+  assert.ok(reasons.includes('no_research_content'));
+  const nijhuis={title:'Bas Nijhuis. Niet zeiken, voetballen!',author:'Eddy Ley, van der',isbn:'9789048846757'};
+  const official='<h1>Het Boek</h1><h3>Het Boek van Bas Nijhuis:</h3><h1>Niet zeiken, voetballen!</h1><h3>Geschreven door Eddy van der Ley</h3><p>Een scheidsrechter vertelt in anekdotes over zijn werk, omgang met spelers, internationale wedstrijden en humor in de sport.</p><h3>Bestellen</h3><p>Niet overnemen.</p>';
+  const sports=parseResearchPage(official,nijhuis,'https://example.org/het-boek');
+  assert.equal(sports?.sourceKind,'analysis');assert.ok(sports.researchText.includes('anekdotes'));
+  assert.equal(parseResearchPage(official.replace('Eddy van der Ley','Andere Auteur'),nijhuis,'https://example.org/het-boek'),null);
+  const otherEdition='<script type="application/ld+json">'+JSON.stringify({'@type':'Book',name:'Matilda',author:{name:'Roald Dahl'},isbn:'9789026135187',numberOfPages:999,description:'Een slim meisje voelt zich thuis onbegrepen. Op school ontdekt ze dat haar juf haar helpt om haar talenten te ontwikkelen.'})+'</script>';
+  const work=parseResearchPage(otherEdition,matilda,'https://example.org/other-edition');
+  assert.equal(work?.isbn,'');assert.equal(work?.pageCount,undefined);assert.equal(work?.confidence,'title_author');
+  const ranked=rankResearchCandidates([{title:'Pizzamaffia',url:'https://www.marktplaats.nl/l/boeken',snippets:[pizza.isbn]},
+    {title:'Boekverslag Nederlands Pizzamaffia door Khalid Boudou (1e klas vwo)',url:'https://www.scholieren.com/verslag/1',snippets:[]}],pizza);
+  assert.equal(ranked[0].url,'https://www.scholieren.com/verslag/1');
   const fetched=[];
   const target=targetFor(book);
   const attemptBudget={remaining:1,visited:new Set(),robots:new Map()};
