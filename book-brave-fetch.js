@@ -304,7 +304,107 @@ function parseBookPage(html,target,url) {
 // Separate work-level reading of book reviews/analyses. The legacy edition
 // parser remains unchanged. Never use review article text to fill edition
 // facts. Require an exact book heading and full author, not a title substring.
-function parseResearchPage(html,target,url){
+// Work-level identity and content recognition is separate from the edition
+// parser. Explicit book qualifiers and article headings are not new ISBNs.
+function researchHeadingMatches(target,value){
+  const heading=String(value||'').replace(/\s+\|\s+.*$/,'').replace(/\s*\(\s*\d{1,2}e?\s+klas\s+[^)]{1,35}\)\s*$/i,'');
+  const lead=heading.match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?:\s+(?:nederlands|engels))?\s+(.+)$/i);
+  if(!lead)return false;
+  const title=normalize(target.title),author=normalize(target.author);
+  const rest=normalize(lead[1]);
+  if([title+' '+author,author+' '+title].includes(rest))return true;
+  const explicit=lead[1].match(/^(.+?)\s+(?:door|van|by)\s+(.+)$/i);
+  return Boolean(explicit&&normalize(explicit[1])===title&&equivalentAuthorName(explicit[2],target.author));
+}
+function researchTitleMatches(target,value){
+  const heading=String(value||'').replace(/\s+\|\s+.*$/,'').trim();
+  return sameWorkTitle(target.title,heading,target.author)
+    ||normalize(heading.replace(/\s*\((?:boek|roman|novel|book)\)\s*$/i,''))===normalize(target.title);
+}
+function cleanResearchBody(value){
+  return String(value||'').replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ')
+    .split(/<h[2-6]\b[^>]*>[\s\S]{0,80}?(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen|references|external links|see also)\s*<\/h[2-6]>/i)[0];
+}
+function workAnalysisPage(target,location,text){
+  return {title:target.title,author:target.author,isbn:'',confidence:'title_author',
+    sourceUrl:location.href,origin:location.hostname,sourceKind:'analysis',
+    description:'',tags:[],researchText:text};
+}
+function labelledWorkAuthors(html){
+  const names=[];
+  for(const m of html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>\s*<td\b[^>]*>([\s\S]*?)<\/td>/gi)){
+    if(/^(?:auteur|author|schrijver|written by)$/i.test(visibleText(m[1],80)))names.push(visibleText(m[2],220));
+  }
+  for(const m of html.matchAll(/<(h[2-6]|p|dt|div|span)\b[^>]*>([\s\S]{0,600}?)<\/\1>/gi)){
+    const value=visibleText(m[2],350);
+    const match=value.match(/^(?:geschreven door|written by|auteur\s*:|author\s*:|schrijver\s*:)\s*(.+)$/i);
+    if(match)names.push(match[1]);
+  }
+  return names;
+}
+function extractWorkAnalysis(html,target,location,report){
+  const headings=[...html.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)].slice(0,30);
+  const article=html.match(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/i)||html.match(/<main\b[^>]*>([\s\S]*?)<\/main\s*>/i);
+  const body=cleanResearchBody(article?.[1]||'');
+  // Explicit review headings identify the work, not the reviewer. Support
+  // grade labels and exact author tokens without accepting arbitrary suffixes.
+  const review=headings.find(m=>researchHeadingMatches(target,visibleText(m[2],500)));
+  if(review){
+    const text=visibleText(body,5000);
+    if(text.length<90){report('no_research_content');return null;}
+    return workAnalysisPage(target,location,text);
+  }
+  // An exact title can be qualified with "(novel)" or "(boek)" but
+  // not "(film)", a sequel number, or an arbitrary subtitle.
+  // Some official pages separate "Het boek van X" and the actual title.
+  const heading=headings.find((m,i)=>{
+    const value=visibleText(m[2],500);
+    if(researchTitleMatches(target,value))return true;
+    const previous=headings[i-1];
+    if(!previous||m.index-previous.index>600)return false;
+    const prefix=visibleText(previous[2],350).match(/^(?:het boek van|the book by)\s+(.+?)\s*:?\s*$/i);
+    return Boolean(prefix&&normalize(prefix[1]+' '+value)===normalize(target.title));
+  });
+  // A review whose title is followed by a separately labelled author is
+  // also admissible. Do not rely on a surname anywhere in the navigation.
+  const reviewTitle=headings.find(m=>{
+    const lead=visibleText(m[2],500).match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?:\s+(?:nederlands|engels))?\s+(.+)$/i);
+    return lead&&normalize(lead[1])===normalize(target.title);
+  });
+  if(!heading&&!reviewTitle){report('work_identity_mismatch');return null;}
+  const selected=heading||reviewTitle;
+  const near=html.slice(selected.index+selected[0].length,selected.index+selected[0].length+2200);
+  const candidates=labelledWorkAuthors(near);
+  // A labelled author in a book's infobox is valid work identity.
+  if(!candidates.length&&heading)candidates.push(...labelledWorkAuthors(html.slice(0,90000)));
+  if(!candidates.length||!candidates.every(name=>equivalentAuthorName(name,target.author))){
+    report('work_author_mismatch');return null;
+  }
+  const parts=[];
+  // Prefer explicitly marked plot/description sections, never page footer,
+  // reference lists or adaptation descriptions. Other ISBNs remain work-only.
+  const section=/<h[2-6]\b[^>]*>([\s\S]*?)<\/h[2-6]\s*>/gi;
+  for(const m of html.matchAll(section)){
+    if(!/^(?:plot|verhaal|inhoud|samenvatting|description|beschrijving|omschrijving|over het boek)(?:\s+edit|\s+bewerken)?$/i.test(visibleText(m[1],150)))continue;
+    const after=html.slice(m.index+m[0].length,m.index+m[0].length+40000).split(/<h[1-6]\b/i)[0];
+    const paragraphs=[...cleanResearchBody(after).matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(p=>visibleText(p[1],2500)).filter(Boolean);
+    if(paragraphs.length)parts.push(paragraphs.join(' '));
+  }
+  if(!parts.length&&reviewTitle&&body)parts.push(visibleText(body,5000));
+  if(!parts.length){
+    // Adjacent description paragraphs after the verified title/author.
+    // The following unrelated section must not be included.
+    const adjacent=html.slice(selected.index+selected[0].length,selected.index+selected[0].length+12000)
+      .replace(/<h[2-6]\b[^>]*>\s*(?:geschreven door|written by|auteur\s*:|author\s*:)[\s\S]*?<\/h[2-6]>/i,'')
+      .split(/<h[1-6]\b/i)[0];
+    parts.push(...[...cleanResearchBody(adjacent).matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(p=>visibleText(p[1],2500)));
+    parts.push(...labelledDescriptions(html));
+  }
+  const text=parts.map(narrativeDescription).filter(Boolean).join('\n').slice(0,5000);
+  if(text.length<90){report('no_research_content');return null;}
+  return workAnalysisPage(target,location,text);
+}
+function parseResearchPage(html,target,url,report=()=>{}){
   if(typeof html!=='string'||html.length>700000)return null;
   let location;
   try{location=safeCoverUrl(url);if(location.protocol!=='https:')return null;}catch{return null;}
@@ -339,7 +439,7 @@ function parseResearchPage(html,target,url){
   }
   // An exact ISBN cannot override a conflicting explicitly supplied author.
   const sourceAuthorMatches=base?.author&&equivalentAuthorName(base.author,target.author);
-  if(base&&base.author&&!sourceAuthorMatches)return null;
+  if(base&&base.author&&!sourceAuthorMatches){report('work_author_mismatch');return null;}
   if(base&&(base.confidence==='isbn'||(sameWorkTitle(target.title,base.title,target.author)&&sourceAuthorMatches))){
     const sourceTerms={};
     const values=x=>(Array.isArray(x)?x:[x]).map(asOne).filter(x=>typeof x==='string'&&x.trim()).slice(0,40);
@@ -352,29 +452,16 @@ function parseResearchPage(html,target,url){
       const terms=values(value);
       if(terms.length)sourceTerms[key]=terms;
     }
-    return {...base,title:target.title,author:target.author,sourceTerms};
+    if(base.isbn&&base.isbn!==target.isbn){
+      if(base.description&&sourceAuthorMatches&&sameWorkTitle(target.title,base.title,target.author))
+        return workAnalysisPage(target,location,base.description);
+      report('edition_identity_mismatch');return null;
+    }
+    const result={...base,title:target.title,author:target.author,sourceTerms};
+    if(base.confidence==='isbn'||base.description||base.tags.length||Object.keys(sourceTerms).length)return result;
+    return extractWorkAnalysis(html,target,location,report);
   }
-  const h1=html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i);
-  if(!h1)return null;
-  const heading=normalize(visibleText(h1[1],500));
-  const lead=heading.match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?: nederlands| engels)?\s+(.+)$/);
-  if(!lead)return null;
-  const full=[title+' '+author,title+' door '+author,title+' van '+author,author+' '+title];
-  const article=html.match(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/i)
-    ||html.match(/<main\b[^>]*>([\s\S]*?)<\/main\s*>/i);
-  if(!article)return null;
-  const body=article[1].replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ')
-    .split(/<h[2-6]\b[^>]*>\s*(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen)\b/i)[0];
-  const researchText=visibleText(body,5000);
-  const labelledAuthor=normalize(researchText.slice(0,500));
-  if(!full.includes(lead[1])&&!(lead[1]===title&&
-    (' '+labelledAuthor+' ').includes(' auteur '+author+' ')))return null;
-  if(researchText.length<90)return null;
-  // A review can describe a work, not its specific paperback/hardback.
-  // Never emit its ISBN, page count, cover, year, etc. as edition evidence.
-  return {title:target.title,author:target.author,isbn:'',confidence:'title_author',
-    sourceUrl:location.href,origin:location.hostname,sourceKind:'analysis',
-    description:'',tags:[],researchText};
+  return extractWorkAnalysis(html,target,location,report);
 }
 // Race non-abortable DNS/policy promises against the same end-to-end deadline.
 // Late resolutions/rejections are handled without opening another connection.
@@ -545,8 +632,23 @@ function candidateMayMatch(target,candidate){
     .map(normalize).filter(part=>part.length>=7&&part.split(' ').length>=2)
     .some(part=>(' '+title+' ').includes(' '+part+' '));
 }
+function rankResearchCandidates(candidates,target){
+  const score=candidate=>{
+    try{
+      const url=new URL(candidate.url),host=url.hostname.toLowerCase(),path=url.pathname.toLowerCase();
+      const commerce=/(?:^|\.)(?:marktplaats\.nl|ebay\.[a-z.]+|amazon\.[a-z.]+|abebooks\.[a-z.]+)$/.test(host)
+        ||/(?:^|\/)(?:search|zoeken|zoekresultaten|listing|lst|plp)(?:\/|$)/.test(path);
+      const review=researchHeadingMatches(target,candidate.title)||/(?:^|\/)(?:boekverslag|boekbespreking|verslag|recensie)(?:\/|-)/.test(path);
+      const reference=/(?:^|\.)(?:wikipedia\.org|bibliotheek\.nl|lezenvoordelijst\.nl)$/.test(host);
+      return (commerce?-30:0)+(review?12:0)+(reference?9:0)+(researchTitleMatches(target,candidate.title)?5:0)
+        +(narrativeDescription(snippetText(candidate))?3:0);
+    }catch{return -100;}
+  };
+  return rankPublisherCandidates(candidates,target).sort((a,b)=>score(b)-score(a));
+}
 async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFailure=()=>{},onDiagnostic=()=>{},parsePage=parseBookPage,attemptBudget=null}={}) {
-  const candidates=rankPublisherCandidates((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
+  const rank=parsePage===parseResearchPage?rankResearchCandidates:rankPublisherCandidates;
+  const candidates=rank((Array.isArray(search?.pages)?search.pages:[]).slice(0,8),target);
   const outputs=[];
   const visited=attemptBudget?.visited||new Set(),robots=attemptBudget?.robots||new Map();
   async function takeAttempt(url){
@@ -607,8 +709,9 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
       onDiagnostic(failureDetail(u.href,'page',page));
       continue;
     }
-    const parsed=parsePage(page.body,target,page.finalUrl||u.href);
-    onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:parsed?'verified':'identity_or_content_mismatch',httpStatus:page.status,elapsedMs:page.elapsedMs});
+    let rejection='identity_or_content_mismatch';
+    const parsed=parsePage(page.body,target,page.finalUrl||u.href,reason=>{if(['work_identity_mismatch','work_author_mismatch','edition_identity_mismatch','no_research_content'].includes(reason))rejection=reason;});
+    onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:parsed?'verified':rejection,httpStatus:page.status,elapsedMs:page.elapsedMs});
     if(parsed)outputs.push(parsed);
   }
   return outputs;
@@ -623,4 +726,4 @@ function selectImageResult(images,target) {
   return '';
 }
 module.exports={normalize,sameWorkTitle,matchTitleAuthor,parseMonthlyRemaining,queryFor,fetchBrave,
-  parseBookPage,parseResearchPage,fetchHtml,robotsAllowed,discoverPages,selectImageResult,rankPublisherCandidates,candidateMayMatch};
+  parseBookPage,parseResearchPage,fetchHtml,robotsAllowed,discoverPages,selectImageResult,rankPublisherCandidates,rankResearchCandidates,researchHeadingMatches,candidateMayMatch};
