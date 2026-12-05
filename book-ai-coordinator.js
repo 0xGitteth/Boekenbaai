@@ -170,7 +170,8 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         let httpStatus=null,completionTokens=null,reasoningTokens=null,finishReason=null,errorType=null,errorCode=null;
         const safeErrorValues=new Set(['invalid_request_error','authentication_error','permission_error','rate_limit_error','server_error','internal_server_error','json_validate_failed','model_not_found','model_decommissioned','model_permission_blocked_org','model_permission_blocked_project','rate_limit_exceeded','capacity_exceeded','context_length_exceeded']);
         const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:permit.tokens,reportedTokens,
-          elapsedMs:Math.max(0,now()-startedAt),maxOutputTokens,
+          elapsedMs:Math.max(0,now()-startedAt),maxOutputTokens,inputBytes:Buffer.byteLength(input,'utf8'),
+          responseFormat:format?'json_schema':structured?'json_object':'prompt_json',
           ...(httpStatus!==null?{httpStatus}:{}),...(completionTokens!==null?{completionTokens}:{}),
           ...(reasoningTokens!==null?{reasoningTokens}:{}),...(finishReason?{finishReason}:{}),
           ...(errorType?{errorType}:{}),...(errorCode?{errorCode}:{}),
@@ -192,6 +193,12 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
               const error=(await boundedJson(res,16384))?.error;
               if(safeErrorValues.has(error?.type))errorType=error.type;
               if(safeErrorValues.has(error?.code))errorCode=error.code;
+              // Diagnose the syntax of a rejected generation, when supplied,
+              // without retaining or accepting any of its content.
+              if(errorCode==='json_validate_failed'&&typeof error.failed_generation==='string'){
+                try{JSON.parse(error.failed_generation);validationCounts.failedGenerationJson=1;}
+                catch{validationCounts.failedGenerationNotJson=1;}
+              }
             }catch{}
           }
           if(res.status===402){outcome='billing_blocked';mustBlock=true;}
@@ -213,7 +220,9 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
               if(reason==='length')outcome='output_limit';
               else if(typeof content==='string'&&content.length<=100000){
                 try{
-                  const parsed=JSON.parse(content);
+                  let parsed;
+                  try{parsed=JSON.parse(content);}
+                  catch{validationCounts.jsonSyntax=1;throw Error('json_syntax');}
                   outcome='invalid_schema';
                   const value=validate(parsed,validationCounts);
                   if(value!==null&&value!==undefined&&value!==false){
