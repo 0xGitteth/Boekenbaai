@@ -1,10 +1,11 @@
 'use strict';
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
-const {discoverPages,parseResearchPage,candidateMayMatch,normalize,sameWorkTitle}=require('./book-brave-fetch');
+const {discoverPages,parseResearchPage,candidateMayMatch,normalize,sameWorkTitle,researchHeadingMatches}=require('./book-brave-fetch');
+const {narrativeDescription}=require('./book-brave-description');
 const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
-  isbn:'boek',description:'beschrijving samenvatting uitgever',
+  isbn:'boek',description:'boek inhoud samenvatting',
   themes:'thema onderwerpen trefwoorden',analysis:'boekverslag analyse motieven',
   characters:'personages hoofdpersonen',reading:'leesniveau doelgroep',
   review:'recensie boekbespreking',series:'serie delen'
@@ -51,10 +52,12 @@ function fragmentPage(target,candidate,provider){
   const title=normalize(target.title),author=normalize(target.author);
   if(!url||title.length<5||!author||!Array.isArray(candidate.snippets))return null;
   const exactHeading=sameWorkTitle(target.title,candidate.title,target.author);
+  const identifiedReview=researchHeadingMatches(target,candidate.title);
   const has=(text,value)=>(' '+text+' ').includes(' '+value+' ');
   const relevant=candidate.snippets.slice(0,3).filter(raw=>{
     if(typeof raw!=='string'||raw.trim().length<80)return false;
     const text=normalize(raw);
+    if(identifiedReview&&has(text,title)&&narrativeDescription(raw))return true;
     if(!has(text,author))return false;
     if(exactHeading)return true;
     // Search result lists need stronger, local identity than a title
@@ -132,7 +135,7 @@ async function nextIntent(target,pages,used,coordinator){
   const remaining=Object.keys(INTENTS).filter(k=>!used.has(k));
   if(!remaining.length)return null;
   if(!used.size)return target.isbn?'isbn':'description';
-  const fallback=!fields(pages).description&&remaining.includes('description')?'description'
+  const fallback=remaining.includes('description')?'description'
     :!fields(pages).topics&&remaining.includes('themes')?'themes'
     :remaining.find(k=>k!=='isbn')||remaining[0];
   if(!coordinator||typeof coordinator.ask!=='function')return fallback;
