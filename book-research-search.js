@@ -1,8 +1,7 @@
 'use strict';
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
-const {discoverPages,parseResearchPage,candidateMayMatch,normalize,sameWorkTitle,researchHeadingMatches}=require('./book-brave-fetch');
-const {narrativeDescription}=require('./book-brave-description');
+const {discoverPages,parseResearchPage,rankResearchCandidates,cleanPublicResearchText}=require('./book-brave-fetch');
 const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'boek inhoud samenvatting',
@@ -42,31 +41,19 @@ function candidateRows(payload,provider){
   }
   return pages;
 }
-// Public search excerpts are a lower-confidence, work-level source, never
-// an edition check. A fragment must identify the work within the same
-// chunk or a matching result heading plus the full author in that chunk.
-// Keep the text in this run only; it must not enter page/edition checkpoints.
+// Search excerpts are candidate work evidence, never bibliographic proof.
+// Keep observed search heading and separate excerpts. No fabricated target
+// identity, exact-title gate, or requirement that the author be repeated.
 function fragmentPage(target,candidate,provider){
-  if(provider!=='tavily'||!target||!candidate)return null;
+  if(!['tavily','exa'].includes(provider)||!target||!candidate)return null;
   const url=sourceReference(candidate.url);
-  const title=normalize(target.title),author=normalize(target.author);
-  if(!url||title.length<5||!author||!Array.isArray(candidate.snippets))return null;
-  const exactHeading=sameWorkTitle(target.title,candidate.title,target.author);
-  const identifiedReview=researchHeadingMatches(target,candidate.title);
-  const has=(text,value)=>(' '+text+' ').includes(' '+value+' ');
-  const relevant=candidate.snippets.slice(0,3).filter(raw=>{
-    if(typeof raw!=='string'||raw.trim().length<80)return false;
-    const text=normalize(raw);
-    if(identifiedReview&&has(text,title)&&narrativeDescription(raw))return true;
-    if(!has(text,author))return false;
-    if(exactHeading)return true;
-    // Search result lists need stronger, local identity than a title
-    // substring. Do not join disjoint chunks to manufacture identity.
-    return title.length>=12&&title.includes(' ')&&(has(text,author+' '+title)||has(text,title+' '+author)||has(text,title+' door '+author)||has(text,title+' van '+author));
-  });
-  const researchText=relevant.map(raw=>raw.trim().slice(0,650)).join('\n').slice(0,1500);
-  return researchText?{title:target.title,author:target.author,isbn:'',confidence:'title_author',
-    sourceUrl:url,sourceKind:'search_fragment',searchProvider:'tavily',researchText}:null;
+  if(!url||!Array.isArray(candidate.snippets))return null;
+  const chunks=candidate.snippets.slice(0,3).map(raw=>cleanPublicResearchText(raw,650))
+    .filter(text=>text.length>=70&&(text.match(/\p{L}+/gu)||[]).length>=9);
+  if(!chunks.length)return null;
+  const heading=cleanPublicResearchText(candidate.title,220);
+  const researchText=[heading,...chunks].filter(Boolean).join('\n\n').slice(0,1600);
+  return {confidence:'candidate',sourceUrl:url,sourceKind:'search_fragment',searchProvider:provider,researchText};
 }
 function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=15000,reserveGate=(_db,run)=>run()}={}){
   if(typeof commit!=='function')throw Error('durable_commit_required');
@@ -103,8 +90,8 @@ function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch
           else{
             const pages=candidateRows(payload,c.id);
             if(pages){
-              const matched=pages.filter(page=>candidateMayMatch(target,page));
-              if(matched.length)return {ok:true,provider:c.id,pages:matched,attempts};
+              const ranked=rankResearchCandidates(pages,target);
+              if(ranked.length)return {ok:true,provider:c.id,pages:ranked,attempts};
               lastEmpty=c.id;status='no_candidates';
             }
           }
@@ -134,9 +121,13 @@ const fields=pages=>{
 async function nextIntent(target,pages,used,coordinator){
   const remaining=Object.keys(INTENTS).filter(k=>!used.has(k));
   if(!remaining.length)return null;
-  if(!used.size)return target.isbn?'isbn':'description';
+  if(!used.size)return 'description';
+  const coverage=fields(pages);
   const fallback=remaining.includes('description')?'description'
-    :!fields(pages).topics&&remaining.includes('themes')?'themes'
+    :!coverage.description&&remaining.includes('analysis')?'analysis'
+    :target.isbn&&(!coverage.pages||!coverage.publisher)&&remaining.includes('isbn')?'isbn'
+    :remaining.includes('analysis')?'analysis'
+    :!coverage.topics&&remaining.includes('themes')?'themes'
     :remaining.find(k=>k!=='isbn')||remaining[0];
   if(!coordinator||typeof coordinator.ask!=='function')return fallback;
   const decision=await coordinator.ask({
@@ -156,9 +147,28 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x))),attempts=[];
   const priorCompleted=resumeFrom?.completedSearches||0;
   const cached=Array.isArray(cachedSources)?cachedSources.slice(0,6):[];
-  const fragments=new Map();
+  const fragments=new Map(),researchCandidates=new Map();
   const allSources=()=>[...pages,...cached];
-  const analysisSources=()=>[...allSources(),...[...fragments.values()].filter(p=>!urls.has(p.sourceUrl))];
+  const keepCandidate=p=>{
+    const ref=sourceReference(p?.sourceUrl);
+    if(!ref||p.confidence!=='candidate'||p.sourceKind!=='candidate_page'||typeof p.researchText!=='string')return false;
+    if(!researchCandidates.has(ref)&&researchCandidates.size>=maxPages)return false;
+    researchCandidates.set(ref,{...p,sourceUrl:ref});return true;
+  };
+  // Reserve room for actual original pages AND search snippets instead of
+  // letting numerous short catalogue records crowd them out. Each source
+  // still competes for the same bounded model input, not a new AI call.
+  const analysisSources=()=>{
+    const checked=allSources().filter(p=>prepareAnalysisEvidence(book,[p]).length);
+    const original=[...researchCandidates.values()];
+    const occupied=new Set([...checked,...original].map(p=>p.sourceUrl).filter(Boolean));
+    const snippets=[...fragments.values()].filter(p=>!occupied.has(p.sourceUrl));
+    const selected=[...checked.slice(0,2),...original.slice(0,2),...snippets.slice(0,2)];
+    for(const p of [...checked.slice(2),...original.slice(2),...snippets.slice(2)]){
+      if(selected.length>=6)break;selected.push(p);
+    }
+    return selected;
+  };
   const keep=p=>{
     if(!p||typeof p.sourceUrl!=='string'||urls.has(p.sourceUrl)||pages.length>=maxPages)return;
     // The guarded parser is responsible for matching the identity. Initial
@@ -188,19 +198,19 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     return allowed===true;
   }};
   async function checkpoint(phase){
-    if(await onCheckpoint({phase,intents:[...used],pages,attempts,sourceDiagnostics,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
+    if(await onCheckpoint({phase,intents:[...used],pages,candidateUrls:[...researchCandidates.keys()],attempts,sourceDiagnostics,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
       throw Error('checkpoint_not_saved');
   }
   // No raw source body is kept in the durable job. On resume, revalidate
   // previously verified references within the ORIGINAL remaining page budget.
   // Never repeat a paid search intent merely to recover source text.
   if(resumeFrom&&attemptBudget.remaining>0){
-    const refs=[...new Set([...pending,...(resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean)])].slice(0,12);
+    const refs=[...new Set([...pending,...(resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean),...(resumeFrom.candidateUrls||[]).map(sourceReference).filter(Boolean)])].slice(0,12);
     if(refs.length){
       attemptBudget.revalidating=true;
       try{
         const found=await readPages({pages:refs.map(url=>({url,title:target.title,snippets:[target.author]}))},target,
-          {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget,onDiagnostic:diagnostic});
+          {maxPages:Math.min(maxPages,attemptBudget.remaining),parsePage:parseResearchPage,attemptBudget,onDiagnostic:diagnostic,onResearchCandidate:keepCandidate});
         for(const p of found)keep(p);
         for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
       }finally{attemptBudget.revalidating=false;}
@@ -216,14 +226,16 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     await checkpoint('search_started');
     const result=await searcher.search(target,intent);
     if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');break;}
-    const candidates=result.pages.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
+    const ranked=rankResearchCandidates(result.pages,target);
+    const candidates=ranked.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
     // A repeated URL may carry a new relevant excerpt in a different
     // search direction. Fetch deduplication must not discard that excerpt.
-    for(const candidate of result.pages){
+    for(const candidate of ranked){
       const fragment=fragmentPage(target,candidate,result.provider);
-      if(!fragment||urls.has(fragment.sourceUrl))continue;
-      if(fragments.has(fragment.sourceUrl))continue;
-      if(fragments.size>=4)break;
+      if(!fragment)continue;
+      const prior=fragments.get(fragment.sourceUrl);
+      if(prior&&prior.researchText.length>=fragment.researchText.length)continue;
+      if(!prior&&fragments.size>=6)continue;
       fragments.set(fragment.sourceUrl,fragment);
     }
     // Keep only bounded, unverified candidate references before attempting
@@ -238,7 +250,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
       // not consume all page attempts before the next search can run.
       const share=Math.min(attemptBudget.remaining,Math.ceil(attemptBudget.remaining/Math.max(1,maxQueries-used.size+1)));
       const queryBudget={...attemptBudget,remaining:share};
-      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic});}
+      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic,onResearchCandidate:keepCandidate});}
       catch{pageError=true;}
       finally{attemptBudget.remaining-=share-queryBudget.remaining;}
       if(pageError){attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
@@ -255,7 +267,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const evidence=prepareAnalysisEvidence(book,analysisSources(),maxInputBytes);
   if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
   const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes});
-  const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,analysisMetrics:analysis.metrics||[]};
+  const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,candidatePageCount:evidence.filter(e=>e.sourceKind==='candidate_page').length,analysisMetrics:analysis.metrics||[]};
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
   return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims:analysis.value,
     analysisProvider:analysis.provider||null,...analysisDetails};
