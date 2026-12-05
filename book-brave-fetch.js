@@ -322,8 +322,26 @@ function researchTitleMatches(target,value){
     ||normalize(heading.replace(/\s*\((?:boek|roman|novel|book)\)\s*$/i,''))===normalize(target.title);
 }
 function cleanResearchBody(value){
-  return String(value||'').replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ')
-    .split(/<h[2-6]\b[^>]*>[\s\S]{0,80}?(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen|references|external links|see also)\s*<\/h[2-6]>/i)[0];
+  const text=String(value||'').replace(/<(script|style|noscript|nav|aside|footer|header|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ');
+  const cutoff=[...text.matchAll(/<h[2-6]\b[^>]*>([\s\S]*?)<\/h[2-6]\s*>/gi)].find(m=>
+    /^(?:reacties|andere boekverslagen|gerelateerde boeken|aanbevolen|comments|references|external links|see also)\b/i.test(visibleText(m[1],200)));
+  return cutoff?text.slice(0,cutoff.index):text;
+}
+// Bind work identity to one content container, not the first article on
+// the page. A title immediately before the article is supported only if
+// no other primary heading intervenes and the article has no foreign H1.
+function bodyForHeading(html,heading){
+  const start=heading.index+heading[0].length;
+  const containers=[...html.matchAll(/<(article|main)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)];
+  for(const kind of ['article','main']){
+    for(const m of containers.filter(x=>x[1].toLowerCase()===kind)){
+      const bodyStart=m.index+m[0].indexOf('>')+1,bodyEnd=bodyStart+m[2].length;
+      if(heading.index>=bodyStart&&start<=bodyEnd)return html.slice(start,bodyEnd);
+      if(m.index>=start&&m.index-start<=1500&&!/<h1\b|<\/article\b|<\/main\b/i.test(html.slice(start,m.index))
+        &&!/<h1\b/i.test(m[2]))return m[2];
+    }
+  }
+  return null;
 }
 function workAnalysisPage(target,location,text){
   return {title:target.title,author:target.author,isbn:'',confidence:'title_author',
@@ -343,14 +361,15 @@ function labelledWorkAuthors(html){
   return names;
 }
 function extractWorkAnalysis(html,target,location,report){
+  // Ignore unrelated navigation and sidebar headings before matching.
+  // Keep the main article header because it can contain the book title.
+  html=html.replace(/<(script|style|noscript|nav|aside|footer|form|button)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ');
   const headings=[...html.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)].slice(0,30);
-  const article=html.match(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/i)||html.match(/<main\b[^>]*>([\s\S]*?)<\/main\s*>/i);
-  const body=cleanResearchBody(article?.[1]||'');
-  // Explicit review headings identify the work, not the reviewer. Support
-  // grade labels and exact author tokens without accepting arbitrary suffixes.
-  const review=headings.find(m=>researchHeadingMatches(target,visibleText(m[2],500)));
+  const primary=headings.find(m=>m[1]==='1');
+  // A related review link must never authenticate the first article.
+  const review=primary&&researchHeadingMatches(target,visibleText(primary[2],500))?primary:null;
   if(review){
-    const text=visibleText(body,5000);
+    const text=visibleText(cleanResearchBody(bodyForHeading(html,review)),5000);
     if(text.length<90){report('no_research_content');return null;}
     return workAnalysisPage(target,location,text);
   }
@@ -359,24 +378,36 @@ function extractWorkAnalysis(html,target,location,report){
   // Some official pages separate "Het boek van X" and the actual title.
   const heading=headings.find((m,i)=>{
     const value=visibleText(m[2],500);
-    if(researchTitleMatches(target,value))return true;
+    if(m===primary&&researchTitleMatches(target,value))return true;
     const previous=headings[i-1];
-    if(!previous||m.index-previous.index>600)return false;
+    // Multiple primary H1s are admissible only for an explicitly composite
+    // title on a generic book page, never a related book elsewhere.
+    if(!primary||m[1]!=='1'||!previous||m.index-previous.index>600
+      ||! /^(?:het boek|the book|boek|book)$/i.test(visibleText(primary[2],100)))return false;
     const prefix=visibleText(previous[2],350).match(/^(?:het boek van|the book by)\s+(.+?)\s*:?\s*$/i);
     return Boolean(prefix&&normalize(prefix[1]+' '+value)===normalize(target.title));
   });
   // A review whose title is followed by a separately labelled author is
   // also admissible. Do not rely on a surname anywhere in the navigation.
-  const reviewTitle=headings.find(m=>{
-    const lead=visibleText(m[2],500).match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?:\s+(?:nederlands|engels))?\s+(.+)$/i);
-    return lead&&normalize(lead[1])===normalize(target.title);
-  });
+  const reviewTitle=primary&&(()=>{
+    const lead=visibleText(primary[2],500).match(/^(?:boekverslag|boekbespreking|recensie|samenvatting|boekanalyse)(?:\s+(?:nederlands|engels))?\s+(.+)$/i);
+    return lead&&normalize(lead[1])===normalize(target.title)?primary:null;
+  })();
   if(!heading&&!reviewTitle){report('work_identity_mismatch');return null;}
   const selected=heading||reviewTitle;
-  const near=html.slice(selected.index+selected[0].length,selected.index+selected[0].length+2200);
-  const candidates=labelledWorkAuthors(near);
-  // A labelled author in a book's infobox is valid work identity.
-  if(!candidates.length&&heading)candidates.push(...labelledWorkAuthors(html.slice(0,90000)));
+  const afterTitle=selected.index+selected[0].length;
+  const container=bodyForHeading(html,selected);
+  // Scope all extraction to the selected work; a second H1 starts another
+  // work. For a page without semantic containers use a bounded continuation.
+  const scope=(container??html.slice(afterTitle,afterTitle+90000)).split(/<h1\b/i)[0].slice(0,90000);
+  const body=cleanResearchBody(scope);
+  const candidates=labelledWorkAuthors(scope.slice(0,2200));
+  // A labelled author in this book's infobox can be below the intro.
+  if(!candidates.length&&heading){
+    for(const table of scope.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi)){
+      if(/\binfobox\b/i.test(attributes(table[1]).class||''))candidates.push(...labelledWorkAuthors(table[2]));
+    }
+  }
   if(!candidates.length||!candidates.every(name=>equivalentAuthorName(name,target.author))){
     report('work_author_mismatch');return null;
   }
@@ -384,9 +415,9 @@ function extractWorkAnalysis(html,target,location,report){
   // Prefer explicitly marked plot/description sections, never page footer,
   // reference lists or adaptation descriptions. Other ISBNs remain work-only.
   const section=/<h[2-6]\b[^>]*>([\s\S]*?)<\/h[2-6]\s*>/gi;
-  for(const m of html.matchAll(section)){
+  for(const m of scope.matchAll(section)){
     if(!/^(?:plot|verhaal|inhoud|samenvatting|description|beschrijving|omschrijving|over het boek)(?:\s+edit|\s+bewerken)?$/i.test(visibleText(m[1],150)))continue;
-    const after=html.slice(m.index+m[0].length,m.index+m[0].length+40000).split(/<h[1-6]\b/i)[0];
+    const after=scope.slice(m.index+m[0].length,m.index+m[0].length+40000).split(/<h[1-6]\b/i)[0];
     const paragraphs=[...cleanResearchBody(after).matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(p=>visibleText(p[1],2500)).filter(Boolean);
     if(paragraphs.length)parts.push(paragraphs.join(' '));
   }
@@ -394,11 +425,11 @@ function extractWorkAnalysis(html,target,location,report){
   if(!parts.length){
     // Adjacent description paragraphs after the verified title/author.
     // The following unrelated section must not be included.
-    const adjacent=html.slice(selected.index+selected[0].length,selected.index+selected[0].length+12000)
+    const adjacent=scope.slice(0,12000)
       .replace(/<h[2-6]\b[^>]*>\s*(?:geschreven door|written by|auteur\s*:|author\s*:)[\s\S]*?<\/h[2-6]>/i,'')
       .split(/<h[1-6]\b/i)[0];
     parts.push(...[...cleanResearchBody(adjacent).matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(p=>visibleText(p[1],2500)));
-    parts.push(...labelledDescriptions(html));
+    parts.push(...labelledDescriptions(scope));
   }
   const text=parts.map(narrativeDescription).filter(Boolean).join('\n').slice(0,5000);
   if(text.length<90){report('no_research_content');return null;}
