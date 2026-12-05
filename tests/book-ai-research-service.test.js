@@ -90,6 +90,19 @@ async function main(){
   assert.equal(job.checkpoint.phase,'analysis_ready');
   assert.equal(job.checkpoint.completedSearches,2);
   assert.ok(!JSON.stringify(db.aiBookResearch).includes('unverified'));
+  // Historic invalid proposals remain auditable but cannot be approved.
+  const legacyDb=structuredClone(db),legacyJob=legacyDb.aiBookResearch.jobs[0];
+  const invalidSummary={...legacyJob.result.claims[0],id:'f'.repeat(64),type:'summary',label:'Samenvatting',conceptId:null};
+  legacyJob.result.claims.push(invalidSummary);
+  const legacyService=createResearchService({settings,loadDb:()=>legacyDb,commit:async fn=>fn(legacyDb),now:()=>now,autoSchedule:false});
+  const legacyView=legacyService.status().jobs[0];
+  assert.equal(legacyView.result.claims.find(x=>x.id===invalidSummary.id).invalidContent,true);
+  assert.equal((await legacyService.approveClaims({jobId:legacyView.id,revision:legacyView.reviewRevision,claimIds:[invalidSummary.id],confirm:true},actor)).status,'invalid_claims');
+  const writeDb=database();
+  enqueue(writeDb,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
+  const writeClaim=claimJob(writeDb,now);
+  finishJob(writeDb,writeClaim.job,{ok:true,claims:[{...invalidSummary,identity:writeClaim.job.identity,status:'proposed'}]},now+1);
+  assert.equal(writeDb.aiBookResearch.jobs[0].result.claims.length,0);
   const editionDb=database();
   enqueue(editionDb,{actorId:actor,bookId:book.id,revision:body.revision,confirm:true,limits:body.limits,now});
   const editionClaim=claimJob(editionDb,now);
