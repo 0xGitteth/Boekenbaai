@@ -401,10 +401,10 @@ function extractWorkAnalysis(html,target,location,report){
   // work. For a page without semantic containers use a bounded continuation.
   const scope=(container??html.slice(afterTitle,afterTitle+90000)).split(/<h1\b/i)[0].slice(0,90000);
   const body=cleanResearchBody(scope);
-  const candidates=labelledWorkAuthors(scope.slice(0,2200));
+  const candidates=labelledWorkAuthors(body.slice(0,2200));
   // A labelled author in this book's infobox can be below the intro.
   if(!candidates.length&&heading){
-    for(const table of scope.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi)){
+    for(const table of body.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi)){
       if(/\binfobox\b/i.test(attributes(table[1]).class||''))candidates.push(...labelledWorkAuthors(table[2]));
     }
   }
@@ -783,13 +783,16 @@ async function discoverPages(search,target,{fetchPage=fetchHtml,maxPages=3,onFai
       continue;
     }
     let rejection='identity_or_content_mismatch';
-    const parsed=parsePage(page.body,target,page.finalUrl||u.href,reason=>{if(['work_identity_mismatch','work_author_mismatch','edition_identity_mismatch','no_research_content'].includes(reason))rejection=reason;});
+    let parsed=null;
+    try{parsed=parsePage(page.body,target,page.finalUrl||u.href,reason=>{if(['work_identity_mismatch','work_author_mismatch','edition_identity_mismatch','no_research_content'].includes(reason))rejection=reason;});}
+    catch(error){if(!onResearchCandidate)throw error;rejection='identity_or_content_mismatch';}
     // The strict parser continues to own edition evidence. The research
     // reader is a separate path and does not inherit the parser's verdict.
     const generic=onResearchCandidate?readResearchCandidate(page.body,page.finalUrl||u.href):null;
     const strictLength=(parsed?.description||'').length+(parsed?.researchText||'').length;
     const candidateAccepted=generic&&(!parsed||strictLength<90||generic.researchText.length>strictLength+200)&&onResearchCandidate(generic)===true;
     onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:parsed?'verified':candidateAccepted?'candidate_for_ai':rejection,httpStatus:page.status,elapsedMs:page.elapsedMs});
+    if(parsed&&candidateAccepted)onDiagnostic({url:page.finalUrl||u.href,stage:'parse',reason:'candidate_for_ai',httpStatus:page.status,elapsedMs:page.elapsedMs});
     if(parsed)outputs.push(parsed);
   }
   return outputs;
