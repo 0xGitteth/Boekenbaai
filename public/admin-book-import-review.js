@@ -370,7 +370,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(Number.isInteger(metric.maxOutputTokens))parts.push('Uitvoer: '+(metric.completionTokens??'onbekend')+' / '+metric.maxOutputTokens+' tokens');
         if(Number.isInteger(metric.reasoningTokens))parts.push('Redeneertokens: '+metric.reasoningTokens);
         const rejects=metric.validationCounts||{};
-        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden',invalidContent:'Ongeldige inhoud',summaryRejected:'Samenvatting afgewezen',summaryMissing:'Geen samenvatting voorgesteld',candidateMatched:'Kandidaatbronnen passend volgens AI',candidateOtherWork:'Ander boek',candidateUncertain:'Werk onzeker',candidateUnusable:'Bron onvoldoende bruikbaar',candidateAssessmentMissing:'Bronbeoordeling ontbreekt',candidateIdentityMismatch:'Identiteitscitaat niet gevonden',candidateClaimRejected:'Voorstel uit niet-bevestigde kandidaatbron'})){
+        for(const [key,label] of Object.entries({invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden',invalidContent:'Ongeldige inhoud',summaryRejected:'Samenvatting afgewezen',summaryMissing:'Geen samenvatting voorgesteld',candidateMatched:'Kandidaatbronnen passend volgens AI',candidateOtherWork:'Ander boek',candidateUncertain:'Werk onzeker',candidateUnusable:'Bron onvoldoende bruikbaar',candidateAssessmentMissing:'Bronbeoordeling ontbreekt',candidateIdentityMismatch:'Identiteitscitaat niet gevonden',candidateClaimRejected:'Voorstel uit niet-bevestigde kandidaatbron',invalidSupport:'Aanvullend broncitaat ongeldig'})){
           if(Number.isInteger(rejects[key])&&rejects[key]>0)parts.push(label+': '+rejects[key]);
         }
         return parts.length?' · '+parts.join(' · '):'';
@@ -480,8 +480,14 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           else if(claim.sourceProvider){const names={boekenbase:'BoekenBase',bureau_isbn:'Bureau ISBN',easycb:'EasyCB',google_books:'Google Books',open_library:'Open Library',isbnbarcode:'ISBNBarcode'};evidence.append(document.createTextNode(names[claim.sourceProvider]||'ISBN-bron'));}
           else evidence.append(document.createTextNode('Bron niet beschikbaar'));
           row.append(evidence);
+          for(const extra of claim.support||[]){
+            const supporting=make('p','hint','Aanvullende '+(['search_fragment','candidate_page'].includes(extra.sourceKind)?'voorlopige ':'')+'bron: ');
+            const extraLink=sourceLink(extra);if(extraLink)supporting.append(extraLink);
+            else if(extra.sourceProvider)supporting.append(document.createTextNode(extra.sourceProvider));
+            row.append(supporting);
+          }
           if(checked)row.append(make('p','hint','Opgeslagen in de kennisdatabase'));
-          else if(job.state==='review')checks.push({input,id:claim.id,fragment:['search_fragment','candidate_page'].includes(claim.sourceKind)});
+          else if(job.state==='review')checks.push({input,id:claim.id,fragment:['search_fragment','candidate_page'].includes(claim.sourceKind)||(claim.support||[]).some(x=>['search_fragment','candidate_page'].includes(x.sourceKind))});
           item.append(row);
         }
         if(job.state==='review'&&checks.length){
