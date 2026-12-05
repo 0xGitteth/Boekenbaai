@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,publicLimits,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
-const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,pageMatchesTarget,approvedKnowledge,cachedResearchSources,verifiedStructuredConcepts,prepareAnalysisEvidence,validClaimContent,analyzeBook}=require('./book-research-knowledge');
 const {collectEditionObservations,mergeEditionObservations,importExistingEditionEvidence,editionView,applySafeEditionChanges}=require('./book-ai-edition-evidence');
 const {importCoverCandidates,pageCoverCandidates,mergeCoverCandidates,measureCover,assessVision,pendingCandidate,recordAssessment,recordVision,coverView,safeMissingCoverChoice,applyMissingCover,upgradeBaseline,primaryUpgradeCandidates,compareCoverPair,safeUpgradeChoice,applyCoverUpgrade,latestCoverAudits,coverUndoMatches,restoreAutoCover}=require('./book-ai-cover-selection');
 const {downloadCover}=require('./lib/cover-assets');
@@ -12,7 +12,7 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
-const BENCHMARK_VERSION=8;
+const BENCHMARK_VERSION=9;
 const BENCHMARK_INPUT_BYTES=3800;
 const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -129,7 +129,7 @@ function resumeJob(db,{actorId,jobId,revision,confirm,now}){
 }
 function publicJob(job,now,edition=[],covers=null){
   const expired=job.state==='running'&&job.leaseUntil<=now;
-  const result=job.result||null;
+  const result=job.result?{...job.result,claims:(job.result.claims||[]).map(c=>validClaimContent(c)?c:{...c,invalidContent:true})}:null;
   const view=expired?{...job,state:'interrupted',finishedAt:job.leaseUntil}:job;
   return {id:job.id,bookId:job.bookId,title:job.title,author:job.author,isbn:job.isbn,
     batchId:job.batchId||null,state:expired?'interrupted':job.state,error:expired?'interrupted':job.error||null,
@@ -410,7 +410,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   delete job.lease;delete job.leaseUntil;job.finishedAt=now;
   if(!getLiveBook(db,job)){job.state='stale';job.error='stale_book';settleBatch(store(db),job,now);return {ok:false,status:'stale_book'};}
   if(!result||typeof result!=='object'){job.state='error';job.error='research_error';settleBatch(store(db),job,now);return {ok:false,status:'research_error'};}
-  const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed')
+  const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed'&&validClaimContent(c))
     .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash])}));
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
@@ -475,7 +475,7 @@ function approve(db,{actorId,jobId,revision,claimIds,confirm,confirmFragments=fa
   if(!job||job.state!=='review'||reviewRevision(job)!==revision||!getLiveBook(db,job))
     return {ok:false,status:'stale_review'};
   const prior=new Set(job.approvedIds||[]),byId=new Map(job.result.claims.map(c=>[c.id,c]));
-  if(claimIds.some(id=>prior.has(id)||!byId.has(id)))return {ok:false,status:'invalid_claims'};
+  if(claimIds.some(id=>prior.has(id)||!byId.has(id)||!validClaimContent(byId.get(id))))return {ok:false,status:'invalid_claims'};
   if(claimIds.some(id=>byId.get(id).sourceKind==='search_fragment')&&confirmFragments!==true)
     return {ok:false,status:'fragment_confirmation_required'};
   const key=digest(job.identity),existing=s.knowledge[key]||{identity:job.identity,claims:[]};
