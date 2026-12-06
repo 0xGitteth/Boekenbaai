@@ -13,6 +13,24 @@ const PROVIDERS=Object.freeze({
   gemini:{url:'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',output:'max_tokens'},
   zai:{url:'https://api.z.ai/api/paas/v4/chat/completions',output:'max_tokens'}
 });
+// Cloudflare Workers AI text rates, neurons per million tokens, checked
+// 2026-12-06 against https://developers.cloudflare.com/workers-ai/platform/pricing/.
+// Only explicitly verified free-tier text models may be configured. Reserve
+// at the higher of input/output rates; no credit for caching or unused tokens.
+const CF_NEURON_RATES=Object.freeze({
+  '@cf/google/gemma-4-26b-a4b-it':[9091,27273],
+  '@cf/zai-org/glm-4.7-flash':[5500,36400],
+  '@cf/qwen/qwen3-30b-a3b-fp8':[4625,30475],
+  '@cf/qwen/qwen3.8-27b':[40909,290909],
+  '@cf/openai/gpt-oss-120b':[31818,68182],
+  '@cf/openai/gpt-oss-20b':[18182,27273]
+});
+const accountingUnit=c=>c.id==='cloudflare'?'neurons':'tokens';
+function neuronReservation(model,tokens){
+  const rates=Object.hasOwn(CF_NEURON_RATES,model)?CF_NEURON_RATES[model]:null;
+  if(!rates||!Number.isSafeInteger(tokens)||tokens<1||tokens>200000)return null;
+  return Math.max(1,Math.ceil(tokens*Math.max(...rates)/1000000));
+}
 const int=n=>Number.isSafeInteger(n)&&n>0;
 const cap=(n,max)=>int(n)&&n<=max;
 const keyValid=k=>typeof k==='string'&&/^[a-z0-9][a-z0-9_.-]{0,100}$/i.test(k);
@@ -37,19 +55,24 @@ function validConfig(c){
       &&new Set(c.visionModels).size===c.visionModels.length&&cap(c.visionInputTokenCeiling,150000)))
     &&(c.pairVisionModels===undefined||(Array.isArray(c.pairVisionModels)&&c.pairVisionModels.every(m=>c.visionModels?.includes(m))
       &&new Set(c.pairVisionModels).size===c.pairVisionModels.length))
-    &&(c.id!=='cloudflare'||c.models.every(m=>m.startsWith('@cf/')))
+    &&(c.id!=='cloudflare'||(c.models.every(m=>Object.hasOwn(CF_NEURON_RATES,m))
+      &&c.workersFreeVerified===true&&!(c.visionModels?.length)&&!(c.pairVisionModels?.length)
+      &&c.limits?.tokensPerDay<=10000&&c.limits?.tokensPerMinute<=10000&&c.limits?.tokensPerMonth<=310000))
     &&(c.id!=='openrouter'||c.models.every(m=>m.endsWith(':free')&&m!=='openrouter/free'))
     &&['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth']
       .every(k=>cap(c.limits?.[k],1000000000)));
 }
-function reserve(db,c,{tokens,now=Date.now()}){
+function reserve(db,c,{tokens,model,now=Date.now()}){
   if(!validConfig(c))return {ok:false,status:'not_configured'};
-  return reserveBudget(db,c,{tokens,now,unit:'tokens'});
+  const unit=accountingUnit(c);
+  const units=unit==='neurons'?(c.models.includes(model)?neuronReservation(model,tokens):null):tokens;
+  if(!units)return {ok:false,status:'not_configured'};
+  return reserveBudget(db,c,{tokens:units,now,unit});
 }
 // Shared durable accounting: search credits and token counts use different
 // provider namespaces and are explicitly tagged with their unit.
 function reserveBudget(db,c,{tokens,now=Date.now(),unit}){
-  if(!keyValid(c?.id)||!keyValid(c?.quotaAccount)||!['tokens','microdollars','credits'].includes(unit)
+  if(!keyValid(c?.id)||!keyValid(c?.quotaAccount)||!['tokens','microdollars','credits','neurons'].includes(unit)
     ||!['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth'].every(k=>cap(c.limits?.[k],1000000000))
     ||!cap(tokens,200000)||!Number.isSafeInteger(now)||now<0||now>253402300799999)
     return {ok:false,status:'not_configured'};
@@ -98,7 +121,7 @@ function publicLimits(c){
 }
 function publicStatus(db,c){
   const x=db.aiResearchQuota?.[c.id];
-  return {provider:c.id,unit:x?.unit||'tokens',limits:publicLimits(c),enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
+  return {provider:c.id,unit:x?.unit||accountingUnit(c),limits:publicLimits(c),enabled:validConfig(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};
 }
 async function boundedJson(response,max=1000000){
   if(!response.body||typeof response.body.getReader!=='function')throw Error('invalid_response');
@@ -164,7 +187,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         const requestTokens=tokens-Buffer.byteLength(system)+Buffer.byteLength(instruction)+(format?Buffer.byteLength(JSON.stringify(format),'utf8'):0)+(imageData?imageData.length*c.visionInputTokenCeiling:0);
         if(requestTokens>200000)continue;
         let permit;
-        try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,now:now()}),purpose));}
+        try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,model,now:now()}),purpose));}
         catch{return {ok:false,status:'ledger_unavailable',attempts,metrics};}
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
@@ -172,7 +195,8 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         const startedAt=now(),validationCounts={};
         let httpStatus=null,completionTokens=null,reasoningTokens=null,finishReason=null,errorType=null,errorCode=null;
         const safeErrorValues=new Set(['invalid_request_error','authentication_error','permission_error','rate_limit_error','server_error','internal_server_error','json_validate_failed','model_not_found','model_decommissioned','model_permission_blocked_org','model_permission_blocked_project','rate_limit_exceeded','capacity_exceeded','context_length_exceeded']);
-        const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:permit.tokens,reportedTokens,
+        const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:requestTokens,reportedTokens,
+          ...(c.id==='cloudflare'?{reservedUnits:permit.tokens,accountingUnit:'neurons'}:{}),
           elapsedMs:Math.max(0,now()-startedAt),maxOutputTokens,inputBytes:Buffer.byteLength(input,'utf8'),
           responseFormat:format?'json_schema':structured?'json_object':'prompt_json',
           ...(structured?{reasoningEffort}:{}),
@@ -217,7 +241,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
             const raw=payload?.choices?.[0]?.message?.content;
             capture?.({stage:'response',content:typeof raw==='string'?raw:null});
             if(Number.isSafeInteger(used)&&used>=0)reportedTokens=used;
-            if(!Number.isSafeInteger(used)||used<0||used>permit.tokens){outcome='usage_unverified';mustBlock=true;}
+            if(!Number.isSafeInteger(used)||used<0||used>requestTokens){outcome='usage_unverified';mustBlock=true;}
             else{
               const completion=payload?.usage?.completion_tokens,reasoning=payload?.usage?.completion_tokens_details?.reasoning_tokens;
               if(Number.isSafeInteger(completion)&&completion>=0&&completion<=used)completionTokens=completion;
@@ -260,4 +284,4 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   }
   return {ask};
 }
-module.exports={validConfig,reserve,reserveBudget,block,publicStatus,publicLimits,createCoordinator,boundedJson};
+module.exports={neuronReservation,validConfig,reserve,reserveBudget,block,publicStatus,publicLimits,createCoordinator,boundedJson};
