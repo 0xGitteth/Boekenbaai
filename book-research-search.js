@@ -2,7 +2,7 @@
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {discoverPages,parseResearchPage,rankResearchCandidates,cleanPublicResearchText}=require('./book-brave-fetch');
-const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook,reviewBook}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'boek inhoud samenvatting',
   themes:'thema onderwerpen trefwoorden',analysis:'boekverslag analyse motieven',
@@ -139,7 +139,7 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
-async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false,maxInputBytes}={}){
+async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false,maxInputBytes,reviewer=null}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
   if(!searcher||typeof searcher.search!=='function'||!Number.isInteger(maxQueries)||maxQueries<1||maxQueries>8
@@ -219,7 +219,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   }
   let stop='query_limit';
   for(let i=used.size;i<maxQueries&&(!resumeFrom||attemptBudget.remaining>0)&&!halted();i++){
-    const intent=await nextIntent(target,allSources(),used,coordinator);
+    const intent=await nextIntent(target,allSources(),used,reviewer?null:coordinator);
     if(halted())break;
     if(!intent){stop='intents_exhausted';break;}
     used.add(intent);
@@ -269,7 +269,14 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes,synthesis:true});
   const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,candidatePageCount:evidence.filter(e=>e.sourceKind==='candidate_page').length,analysisMetrics:analysis.metrics||[]};
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
-  return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims:analysis.value,
-    analysisProvider:analysis.provider||null,...analysisDetails};
+  let claims=analysis.value,editorialReview=null;
+  if(reviewer){
+    const reviewed=halted()?{ok:false,status:'paused'}:await reviewBook({book,evidence,analysis,coordinator:reviewer});
+    analysisDetails.analysisMetrics.push(...(reviewed.metrics||[]));
+    editorialReview={status:reviewed.ok?'reviewed':reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
+    if(reviewed.ok)claims=reviewed.value.claims;
+  }
+  return {ok:true,status:stop==='search_unavailable'||editorialReview&&editorialReview.status!=='reviewed'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims,
+     analysisProvider:analysis.provider||null,analysisModel:analysis.model||null,...analysisDetails,...(editorialReview?{editorialReview}:{})};
 }
 module.exports={INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};
