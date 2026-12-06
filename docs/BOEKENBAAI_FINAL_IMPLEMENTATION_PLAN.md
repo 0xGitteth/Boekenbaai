@@ -97,3 +97,7 @@ Bronverzameling verbeterd bij de drie titels, maar 0 inhoudelijke voorstellen: e
 
 ### Vervolg productiehertest PR #467 (6 december 2026)
 Uitvoerruimte voldoende bij twee titels; 23 rijen afgewezen op veldcontrole, geen bevestigde kandidaatbron. Matilda: ongeldige JSON bij provider. Protocol 12: benoemde JSON-velden met concreet voorbeeld, compatibele verwerking van eerdere rijvorm, specifieke veld- en bronbeoordelingsdiagnostiek, volledige gemockte serviceproef tot opgeslagen samenvatting en handmatige goedkeuring. Geen versoepeling van feitelijke broncontrole of budgetten. Volgende productieproef eerst één titel, daarna alleen uitbreiden bij succes. Werk aan import, uitgebreide boekkaarten en Help me kiezen met gecontroleerde informatie blijft mogelijk; automatische collectieverrijking niet vrijgeven zonder succesvolle productieproef.
+
+
+### Diagnose vóór de volgende productieproef
+PR #468 bevat ook een expliciet ingeschakelde tijdelijke debugopname van één tekstproef. Leg daadwerkelijke aanvraag, broncorpus, antwoord, normalisatie, afwijzingen per rij en resultaat vast om de lokale validator zonder nieuwe AI- of zoekverzoeken te kunnen reproduceren. Alleen startende beheerder, 30 minuten servergeheugen, wisbaar, geen permanente opslag. Houd de volgende live proef beperkt tot één titel. Bij een mislukking eerst de opname analyseren en offline reproduceren voordat een nieuwe wijziging of live proef wordt voorgesteld.

@@ -113,12 +113,12 @@ async function boundedJson(response,max=1000000){
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   }finally{try{await reader.cancel();}catch{}}
 }
-function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=20000,reserveGate=(_db,run)=>run()}={}){
+function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=20000,reserveGate=(_db,run)=>run(),onDebug=null}={}){
   if(typeof commit!=='function')throw Error('durable_commit_required');
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
   // commit must atomically lock/read/write the database and return only
   // after persistence; use the existing database-write coordinator.
-  async function ask({system,input,schema=null,structuredSystem=null,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null}={}){
+  async function ask({system,input,schema=null,structuredSystem=null,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null,debugContext=null}={}){
     if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
       ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
     // Conservative byte-based input reservation plus protocol overhead.
@@ -140,6 +140,9 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
       }
     }
     const attempts=[],metrics=[];
+    // Capture only an opted-in text analysis, not planning or vision.
+    const capture=typeof onDebug==='function'&&purpose==='analysis'&&!imageData
+      ?event=>{try{onDebug(event);}catch{}}:null;
     for(const c of providers){
       if(!validConfig(c))continue;
       const models=[...c.models];
@@ -183,6 +186,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
             body.reasoning_effort='low';
             body.response_format=format||{type:'json_object'};
           }
+          capture?.({stage:'request',provider:c.id,model,body,context:debugContext});
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
           if(Number.isInteger(res.status)&&res.status>=100&&res.status<=599)httpStatus=res.status;
@@ -190,12 +194,13 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           // error body/message may echo source text, model output or secrets.
           if(!res.ok){
             try{
-              const error=(await boundedJson(res,16384))?.error;
+              const error=(await boundedJson(res,capture?1000000:16384))?.error;
               if(safeErrorValues.has(error?.type))errorType=error.type;
               if(safeErrorValues.has(error?.code))errorCode=error.code;
               // Diagnose the syntax of a rejected generation, when supplied,
               // without retaining or accepting any of its content.
               if(errorCode==='json_validate_failed'&&typeof error.failed_generation==='string'){
+                capture?.({stage:'rejected_generation',content:error.failed_generation});
                 try{JSON.parse(error.failed_generation);validationCounts.failedGenerationJson=1;}
                 catch{validationCounts.failedGenerationNotJson=1;}
               }
@@ -208,6 +213,8 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           else{
             const payload=await boundedJson(res);
             const used=payload?.usage?.total_tokens;
+            const raw=payload?.choices?.[0]?.message?.content;
+            capture?.({stage:'response',content:typeof raw==='string'?raw:null});
             if(Number.isSafeInteger(used)&&used>=0)reportedTokens=used;
             if(!Number.isSafeInteger(used)||used<0||used>permit.tokens){outcome='usage_unverified';mustBlock=true;}
             else{
@@ -224,8 +231,9 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
                   try{parsed=JSON.parse(content);}
                   catch{validationCounts.jsonSyntax=1;throw Error('json_syntax');}
                   outcome='invalid_schema';
-                  const value=validate(parsed,validationCounts);
+                  const value=validate(parsed,validationCounts,capture);
                   if(value!==null&&value!==undefined&&value!==false){
+                    capture?.({stage:'result',metric:metric('ok'),accepted:value});
                     metrics.push(metric('ok'));
                     return {ok:true,value,provider:c.id,model,attempts,metrics};
                   }
@@ -235,6 +243,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           }
         }catch{outcome=controller.signal.aborted?'timeout':'provider_error';}
         finally{clearTimeout(timer);}
+        capture?.({stage:'result',metric:metric(outcome),accepted:null});
         attempts.push({provider:c.id,status:outcome});metrics.push(metric(outcome));
         if(mustBlock){
           try{await commit(db=>block(db,c));}

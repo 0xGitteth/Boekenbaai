@@ -422,7 +422,7 @@ function prepareAnalysisEvidence(book,pages,maxInputBytes){
   }
   return out;
 }
-function proposals(book,evidence,output,diagnostics={}){
+function proposals(book,evidence,output,diagnostics={},trace=null){
   if(!targetFor(book)||!Array.isArray(output?.claims)||output.claims.length>40){
     diagnostics.invalidEnvelope=1;
     return null;
@@ -435,21 +435,23 @@ function proposals(book,evidence,output,diagnostics={}){
   for(const row of assessmentRows){
     if(row&&!candidateIds.has(row.sourceId))bump('candidateAssessmentUnknownSource');
   }
+  const assessmentDecision=(source,reason)=>{if(trace)trace.assessments.push({sourceId:source.id,reason});bump(reason);};
   for(const source of evidence.filter(e=>provisionalKind(e.sourceKind))){
     const rows=assessmentRows.filter(a=>a?.sourceId===source.id);
-    if(!rows.length){bump('candidateAssessmentMissing');continue;}
-    if(rows.length>1){bump('candidateAssessmentDuplicate');continue;}
+    if(!rows.length){assessmentDecision(source,'candidateAssessmentMissing');continue;}
+    if(rows.length>1){assessmentDecision(source,'candidateAssessmentDuplicate');continue;}
     const a=rows[0];
-    if(!['same_work','other_work','uncertain'].includes(a.match)){bump('candidateAssessmentInvalidMatch');continue;}
-    if(a.match==='other_work'){bump('candidateOtherWork');continue;}
-    if(a.match==='uncertain'){bump('candidateUncertain');continue;}
-    if(!['substantive','limited','unusable'].includes(a.quality)){bump('candidateAssessmentInvalidQuality');continue;}
-    if(a.quality==='unusable'){bump('candidateUnusable');continue;}
+    if(!['same_work','other_work','uncertain'].includes(a.match)){assessmentDecision(source,'candidateAssessmentInvalidMatch');continue;}
+    if(a.match==='other_work'){assessmentDecision(source,'candidateOtherWork');continue;}
+    if(a.match==='uncertain'){assessmentDecision(source,'candidateUncertain');continue;}
+    if(!['substantive','limited','unusable'].includes(a.quality)){assessmentDecision(source,'candidateAssessmentInvalidQuality');continue;}
+    if(a.quality==='unusable'){assessmentDecision(source,'candidateUnusable');continue;}
     if(typeof a.identityQuote!=='string'||a.identityQuote.trim().length<3||a.identityQuote.length>300
-      ||!norm(source.text).includes(norm(a.identityQuote))){bump('candidateIdentityMismatch');continue;}
-    acceptedCandidates.set(source.id,a.quality);bump('candidateMatched');
+      ||!norm(source.text).includes(norm(a.identityQuote))){assessmentDecision(source,'candidateIdentityMismatch');continue;}
+    acceptedCandidates.set(source.id,a.quality);assessmentDecision(source,'candidateMatched');
   }
-  for(const claim of output.claims){
+  for(const [index,claim] of output.claims.entries()){
+    const decision=(...reasons)=>{if(trace)trace.claims.push({index,reasons});};
     // One rejected row contributes one invalidFields count; individual
     // reason counters may overlap when more than one field is malformed.
     const errors=[];
@@ -461,16 +463,16 @@ function proposals(book,evidence,output,diagnostics={}){
       if(typeof claim.quote!=='string'||claim.quote.trim().length<3||claim.quote.length>300)errors.push('invalidClaimQuote');
       if(typeof claim.sourceId!=='string'||!claim.sourceId.trim())errors.push('invalidClaimSourceId');
     }
-    if(errors.length){bump('invalidFields');for(const error of errors)bump(error);continue;}
-    if(!validClaimContent(claim)){diagnostics.invalidContent=(diagnostics.invalidContent||0)+1;continue;}
+    if(errors.length){bump('invalidFields');for(const error of errors)bump(error);decision(...errors);continue;}
+    if(!validClaimContent(claim)){bump('invalidContent');decision('invalidContent');continue;}
     const source=byId.get(claim.sourceId);
-    if(!source){diagnostics.unknownSource=(diagnostics.unknownSource||0)+1;continue;}
-    if(provisionalKind(source.sourceKind)&&!acceptedCandidates.has(source.id)){bump('candidateClaimRejected');continue;}
-    if(!norm(source.text).includes(norm(claim.quote))){diagnostics.quoteMismatch=(diagnostics.quoteMismatch||0)+1;continue;}
+    if(!source){bump('unknownSource');decision('unknownSource');continue;}
+    if(provisionalKind(source.sourceKind)&&!acceptedCandidates.has(source.id)){bump('candidateClaimRejected');decision('candidateClaimRejected');continue;}
+    if(!norm(source.text).includes(norm(claim.quote))){bump('quoteMismatch');decision('quoteMismatch');continue;}
     // A summary may combine independently traceable passages. Every
     // supplementary citation must pass the same source and quote checks.
     const extra=claim.support===undefined?[]:claim.support;
-    if(!Array.isArray(extra)||extra.length>3||(extra.length&&claim.type!=='summary')){bump('invalidSupport');continue;}
+    if(!Array.isArray(extra)||extra.length>3||(extra.length&&claim.type!=='summary')){bump('invalidSupport');decision('invalidSupport');continue;}
     const support=[];
     let invalidSupport=false;
     for(const entry of extra){
@@ -482,18 +484,29 @@ function proposals(book,evidence,output,diagnostics={}){
         sourceHash:other.hash,quoteHash:digest(norm(entry.quote)),sourceKind:other.sourceKind,scope:other.scope,
         ...(acceptedCandidates.has(other.id)?{sourceAssessment:acceptedCandidates.get(other.id)}:{})});
     }
-    if(invalidSupport){bump('invalidSupport');continue;}
+    if(invalidSupport){bump('invalidSupport');decision('invalidSupport');continue;}
     const c=TYPES.has(claim.type)?conceptFor(claim.label):null;
     // Exact known concept type wins; new concepts remain proposals.
     const type=c?.type||claim.type,label=c?.label||claim.label.trim();
     const key=JSON.stringify([type,c?.id||norm(label),source.id]);
-    if(seen.has(key))continue;seen.add(key);
+    if(seen.has(key)){decision('duplicate');continue;}seen.add(key);
+    decision('accepted');
     items.push({identity:workKey(book),type,label,conceptId:c?.id||null,relevance:claim.relevance,
       sourceUrl:source.url,...(source.provider?{sourceProvider:source.provider}:{}),sourceHash:source.hash,quoteHash:digest(norm(claim.quote)),sourceKind:source.sourceKind,scope:source.scope,...(acceptedCandidates.has(source.id)?{sourceAssessment:acceptedCandidates.get(source.id)}:{}),...(support.length?{support}:{}),status:'proposed'});
   }
   // Preserve independently valid proposals when another claim is malformed.
   // An entirely rejected nonempty answer is still a schema failure.
   return output.claims.length&&!items.length?null:items;
+}
+function validateAnalysisOutput({book,evidence,compact,value,diagnostics={},trace=null}){
+  const expanded=compact?normalizeAnalysis(value,diagnostics):value;
+  if(trace)trace.normalized=expanded;
+  if(!expanded)return null;
+  const accepted=proposals(book,evidence,expanded,diagnostics,trace);
+  if(Array.isArray(expanded.claims)&&!accepted?.some(c=>c.type==='summary')){
+    diagnostics[expanded.claims.some(c=>c?.type==='summary')?'summaryRejected':'summaryMissing']=1;
+  }
+  return accepted;
 }
 async function analyzeBook({book,pages,coordinator,maxInputBytes}={}){
   const target=targetFor(book),evidence=prepareAnalysisEvidence(book,pages,maxInputBytes);
@@ -508,13 +521,11 @@ async function analyzeBook({book,pages,coordinator,maxInputBytes}={}){
   const maxOutputTokens=Math.max(minOutputTokens,Math.min(4096,8000-1024-Buffer.byteLength(input,'utf8')-overhead));
   const result=await coordinator.ask({
     system,schema,structuredSystem,input,maxOutputTokens,
-    validate:(value,diagnostics={})=>{
-      const expanded=compact?normalizeAnalysis(value,diagnostics):value;
-      if(!expanded)return null;
-      const accepted=proposals(book,evidence,expanded,diagnostics);
-      if(Array.isArray(expanded.claims)&&!accepted?.some(c=>c.type==='summary')){
-        diagnostics[expanded.claims.some(c=>c?.type==='summary')?'summaryRejected':'summaryMissing']=1;
-      }
+    debugContext:{book:{title:target.title,author:target.author,metadataIsbn:target.isbn},evidence,compact},
+    validate:(value,diagnostics={},capture=null)=>{
+      const trace=capture?{claims:[],assessments:[]}:null;
+      const accepted=validateAnalysisOutput({book,evidence,compact,value,diagnostics,trace});
+      if(trace)capture({stage:'validation',trace,diagnostics});
       return accepted;
     }
   });
@@ -522,4 +533,4 @@ async function analyzeBook({book,pages,coordinator,maxInputBytes}={}){
   // catalogue write until a separate validation/review policy is integrated.
   return result;
 }
-module.exports={verifiedStructuredConcepts,cachedResearchSources,approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,prepareAnalysisEvidence,validClaimContent,provisionalKind,needsIndependentReview,proposals,analyzeBook};
+module.exports={verifiedStructuredConcepts,cachedResearchSources,approvedKnowledge,approvedAdvisorTraits,researchTopicProjection,researchTopicMatches,conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,sourceReference,pageMatchesTarget,prepareEvidence,prepareAnalysisEvidence,validClaimContent,provisionalKind,needsIndependentReview,proposals,analyzeBook,validateAnalysisOutput};

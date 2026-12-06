@@ -33,6 +33,10 @@ async function main(){
   await go.fire('click');
   const posted=calls.find(c=>c.url.endsWith('/start'));
   assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:2,maxSearchRequests:2,maxAiRequests:1,maxPages:4,maxCoverCandidates:0,maxIsbnLookups:0}});
+  const debugButton=all(root).find(n=>n.textContent==='AI-proef starten met debug');
+  assert.equal(debugButton.disabled,false);
+  await debugButton.fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.debug,true);
   const modelSelect=all(root).find(n=>n['aria-label']==='AI-model voor benchmark');
   modelSelect.value=JSON.stringify(['groq','test']);await modelSelect.fire('change');
   const benchStart=all(root).find(n=>n.textContent==='Modelbenchmark starten');assert.equal(benchStart.disabled,false);

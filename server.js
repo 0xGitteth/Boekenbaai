@@ -5639,7 +5639,17 @@ async function handleApi(req, res, requestUrl) {
     const aiResearchRoot='/api/admin/book-enrichment/ai';
     if(requestUrl.pathname===aiResearchRoot&&req.method==='GET'){
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
-      return sendJson(res,200,aiResearchService.status());
+      return sendJson(res,200,aiResearchService.status(user.id));
+    }
+    if([aiResearchRoot+'/debug/read',aiResearchRoot+'/debug/clear'].includes(requestUrl.pathname)&&req.method==='POST'){
+      res.setHeader('Cache-Control','no-store, private');
+      if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
+      if(!authSecurityForPin.isSameOriginMutation(req,
+        authSecurityForPin.getExpectedOrigin(req,process.env.BOEKENBAAI_PUBLIC_URL||'')))
+        return sendJson(res,403,{message:'Ongeldige aanvraagherkomst.'});
+      const body=await parseBody(req,10000);
+      const result=requestUrl.pathname.endsWith('/read')?aiResearchService.readDebug(body,user.id):aiResearchService.clearDebug(body,user.id);
+      return sendJson(res,result.ok?200:result.status==='forbidden'?403:404,result.ok?result:{...result,message:'Tijdelijke debuggegevens zijn niet beschikbaar.'});
     }
     if([aiResearchRoot+'/start',aiResearchRoot+'/resume',aiResearchRoot+'/approve',aiResearchRoot+'/cover/rollback',aiResearchRoot+'/batch/preview',aiResearchRoot+'/batch/start',aiResearchRoot+'/batch/control'].includes(requestUrl.pathname)&&req.method==='POST'){
       if(!ensureRole(user,['admin']))return sendJson(res,403,{message:'Alleen voor beheerders.'});
@@ -5660,6 +5670,7 @@ async function handleApi(req, res, requestUrl) {
         stale_review:'De gegevens zijn gewijzigd. Vernieuw de voorstellen.',
         stale_cover:'De omslag of boekgegevens zijn gewijzigd. Vernieuw het overzicht.',
         cover_asset_missing:'Het oorspronkelijke omslagbestand is niet meer beschikbaar. Er is niets gewijzigd.',
+        debug_requires_single_manual_trial:'Debuggegevens zijn alleen beschikbaar bij één handmatige proef met maximaal één AI-verzoek, zonder omslag- of ISBN-opvragen en zonder automatische toepassing.',
         invalid_benchmark_model:'Dit AI-model is niet ingesteld voor gratis verwerking.',
         no_benchmark_evidence:'Voor dit boek zijn nog geen bruikbare gecontroleerde ISBN-bronnen opgeslagen. Kies een ander boek of voer eerst regulier onderzoek uit.',
         stale_job:'Het onderzoek is gewijzigd. Vernieuw het overzicht.',

@@ -1,5 +1,6 @@
 'use strict';
 const {createHash,randomUUID}=require('node:crypto');
+const {createResearchDebug}=require('./book-ai-research-debug');
 const {workKey}=require('./book-free-metadata');
 const {validConfig,publicStatus,publicLimits,createCoordinator}=require('./book-ai-coordinator');
 const {validSearchConfig,createSearchCoordinator,researchBook}=require('./book-research-search');
@@ -522,13 +523,14 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
   if(typeof loadDb!=='function'||typeof commit!=='function')throw Error('durable_store_required');
   let running=false,stopped=false,timer=null,claimRetryMs=1000;
   const enabled=settings.enabled===true&&settings.ai?.length>0&&settings.search?.length>0;
-  function status(){
+  const debug=createResearchDebug({now,secrets:[...(settings.ai||[]),...(settings.search||[])].map(c=>c.apiKey)});
+  function status(actorId){
     const db=loadDb(),s=store(db),books=[],seen=new Set();
     for(const b of db.books||[]){
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+    return {enabled,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
       analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',limits:publicLimits(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
@@ -545,10 +547,24 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       benchmark=benchmarkModels(settings).find(x=>x.provider===input.benchmark?.provider&&x.model===input.benchmark?.model);
       if(!benchmark)return {ok:false,status:'invalid_benchmark_model'};
     }
+    const chosen=benchmark?BENCHMARK_LIMITS:limitsFor(input?.limits);
+    const capture=input?.debug===true;
+    if(capture&&(benchmark||!chosen||chosen.maxAiRequests!==1||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
+      ||settings.autoKnowledge===true||settings.autoEdition===true||settings.autoCover===true||settings.autoCoverUpgrade===true))
+      return {ok:false,status:'debug_requires_single_manual_trial'};
     const result=await commit(db=>paused()?{ok:false,status:'paused'}:enqueue(db,{actorId,bookId:input?.bookId,
-      revision:input?.revision,confirm:input?.confirm,limits:benchmark?BENCHMARK_LIMITS:limitsFor(input?.limits),benchmark,now:now()}));
-    if(result.ok)schedule();
+      revision:input?.revision,confirm:input?.confirm,limits:chosen,benchmark,now:now()}));
+    if(result.ok){if(capture)debug.arm(result.job.id,actorId);schedule();}
     return result;
+  }
+  function readDebug(input,actorId){
+    if(!activeAdmin(loadDb(),actorId))return {ok:false,status:'forbidden'};
+    const trace=debug.read(input?.jobId,actorId);
+    return trace?{ok:true,trace}:{ok:false,status:'debug_unavailable'};
+  }
+  function clearDebug(input,actorId){
+    if(!activeAdmin(loadDb(),actorId))return {ok:false,status:'forbidden'};
+    return debug.remove(input?.jobId,actorId)?{ok:true}:{ok:false,status:'debug_unavailable'};
   }
   function previewBatch(input,actorId){
     const db=loadDb();
@@ -593,7 +609,9 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       const gate=kind=>(db,run,purpose)=>stopped||paused()?{ok:false,status:'paused'}
         :reserveForJob(db,claim.job,kind,purpose,now(),run);
       const benchmark=claim.job.benchmark;
-      const coordinator=createCoordinator({providers:benchmark?pinnedBenchmarkProviders(settings,benchmark):settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')});
+      const debugEnabled=debug.status(claim.job.actorId)?.jobId===claim.job.id;
+      const coordinator=createCoordinator({providers:benchmark?pinnedBenchmarkProviders(settings,benchmark):settings.ai,commit,fetchImpl,now,reserveGate:gate('ai'),
+        onDebug:debugEnabled?event=>debug.capture(claim.job.id,claim.job.actorId,event):null});
       if(benchmark){
         const evidence=benchmarkEvidence(loadDb(),claim.book);
         if(benchmark.version!==BENCHMARK_VERSION||evidence?.hash!==benchmark.evidenceHash)
@@ -736,7 +754,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     // Restoring an existing local file needs no enabled external provider.
     return commit(db=>paused()?{ok:false,status:'paused'}:undoCover(db,{actorId,input,now:now(),hasCoverAsset}));
   }
-  return {status,start,resume,previewBatch,startBatch,controlBatch,approveClaims,rollbackCover,runOnce,schedule,stop(){stopped=true;if(timer)clearTimer(timer);timer=null;}};
+  return {status,start,resume,previewBatch,startBatch,controlBatch,approveClaims,rollbackCover,readDebug,clearDebug,runOnce,schedule,stop(){stopped=true;debug.clear();if(timer)clearTimer(timer);timer=null;}};
 }
 module.exports={readResearchConfig,activeAdmin,bookRevision,limitsFor,collectionPlan,enqueueCollection,changeBatch,batchView,enqueue,claimJob,reserveForJob,reservePageAttempt,recordCheckpoint,reserveIsbnLookup,finishIsbnLookup,reserveCoverAssessment,finishCoverAssessment,finishCoverVision,finishJob,resumeJob,
   approve,approvedKnowledge,applyStructuredKnowledge,createResearchService};

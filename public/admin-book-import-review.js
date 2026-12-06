@@ -204,6 +204,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       formFields.append(group);limits[key]=input;
     }
     const start=button('AI-proef starten','btn btn--primary');start.disabled=true;
+    const debugStart=button('AI-proef starten met debug');debugStart.disabled=true;
     const benchmarkSelect=make('select');benchmarkSelect.setAttribute('aria-label','AI-model voor benchmark');
     const benchmarkStart=button('Modelbenchmark starten');benchmarkStart.disabled=true;
     const benchmarkBox=make('div','bb-review__brave-items');
@@ -221,7 +222,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     batchPanel.append(make('h5','','Onderzoek meerdere titels'),make('p','hint','Ontbrekende gegevens krijgen voorrang. Eerder onderzochte ongewijzigde edities worden overgeslagen.'),batchLabel,batchPreviewButton,batchPreview);
     batchPanel.hidden=true;
     form.hidden=true;
-    form.append(bookSearch,bookSelect,formFields,make('p','hint','Alle verzoeken tellen mee voor de gekozen maxima. Alleen geverifieerde gratis configuraties worden gebruikt.'),start,benchmarkBox);
+    form.append(bookSearch,bookSelect,formFields,make('p','hint','Alle verzoeken tellen mee voor de gekozen maxima. Alleen geverifieerde gratis configuraties worden gebruikt.'),start,debugStart,benchmarkBox);
     panel.append(make('summary','','AI-onderzoeksproef'),notice,feedback,refreshButton,providers,form,batchPanel,batchProgress,jobSearch,jobs);
     parent.append(panel);
     let data=null,busy=false,poll=null,selectedBook='',selectedBenchmark='',batchPlan=null,jobLimit=20;
@@ -235,6 +236,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     function active(){return (data?.jobs||[]).some(j=>j.state==='queued'||j.state==='running');}
     function updateStart(){
       start.disabled=busy||!data?.enabled||active()||!bookSelect.value;
+      debugStart.disabled=start.disabled||Object.values(data?.auto||{}).some(Boolean);
       batchPreviewButton.disabled=busy||!data?.enabled||active();
       benchmarkStart.disabled=busy||!data?.enabled||active()||!bookSelect.value||!benchmarkSelect.value;
     }
@@ -392,6 +394,28 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         }
         for(const metric of job.result?.analysisMetrics||[]){
           item.append(make('p','hint','Analyse: '+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
+        }
+        if(data?.debug?.jobId===job.id){
+          const debugPanel=make('div','bb-review__brave-items');
+          debugPanel.append(make('p','hint','Tijdelijke debugopname: alleen voor de startende beheerder, maximaal 30 minuten. Verdwijnt bij een herstart. Geen leerlinggegevens of sleutels delen.'));
+          const view=button('Debuggegevens bekijken'),remove=button('Debuggegevens wissen');
+          const output=make('textarea');output.readOnly=true;output.rows=18;output.hidden=true;
+          output.setAttribute('aria-label','Tijdelijke AI-debuggegevens (JSON)');
+          view.disabled=!data.debug.available;
+          view.addEventListener('click',async()=>{
+            if(view.disabled)return;view.disabled=true;
+            try{
+              const response=await request(base+'/debug/read',{jobId:job.id});
+              output.value=JSON.stringify(response.trace,null,2);output.hidden=false;
+            }catch(error){output.value='';output.hidden=true;feedback.textContent=error.message||'Debuggegevens niet beschikbaar.';}
+            finally{view.disabled=false;}
+          });
+          remove.addEventListener('click',async()=>{
+            output.value='';output.hidden=true;
+            try{await request(base+'/debug/clear',{jobId:job.id});await refresh();}
+            catch(error){feedback.textContent=error.message||'Debuggegevens wissen mislukt.';}
+          });
+          debugPanel.append(view,remove,output);item.append(debugPanel);
         }
         if(job.limits.maxIsbnLookups!==undefined)item.append(make('p','hint','Aanvullende ISBN-bronopvragen: '+(job.used?.isbn||0)+' / '+job.limits.maxIsbnLookups));
         if(job.result)item.append(make('p','hint',Math.max(0,(job.result.sourceCount||0)-(job.result.fragmentSourceCount||0)-(job.result.candidatePageCount||0))+' gecontroleerde bronnen · '+(job.result.candidatePageCount||0)+' voorlopige webpagina’s · '+(job.result.fragmentSourceCount||0)+' voorlopige zoekfragmentbronnen.'));
@@ -572,18 +596,24 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
     });
     refreshButton.addEventListener('click',refresh);
     panel.addEventListener('toggle',()=>{if(panel.open)void refresh();else if(poll){clearTimeout(poll);poll=null;}});
-    start.addEventListener('click',async()=>{
+    async function startResearch(debug=false){
       if(busy||!data?.enabled||active())return;
       const book=(data.books||[]).find(b=>b.id===bookSelect.value);
       if(!book)return;
       const chosen=selectedLimits();if(!chosen)return;
+      if(debug&&(chosen.maxAiRequests!==1||chosen.maxCoverCandidates!==0||chosen.maxIsbnLookups!==0||Object.values(data.auto||{}).some(Boolean))){
+        feedback.textContent='Voor debug: één AI-verzoek, geen aanvullende ISBN- of omslagopvragen en automatische toepassing uit.';return;
+      }
+      if(debug&&!window.confirm('Tijdelijk de exacte openbare broninvoer en AI-uitvoer voor deze proef vastleggen? Alleen zichtbaar voor jou, maximaal 30 minuten in servergeheugen. Bewaar of deel geen persoonlijke of geheime gegevens.'))return;
       if(!window.confirm('Start onderzoek naar '+book.title+' met maximaal '+chosen.maxSearchRequests+
         ' zoekverzoeken, '+chosen.maxAiRequests+' AI-verzoeken en '+chosen.maxCoverCandidates+' omslagbestanden en '+chosen.maxIsbnLookups+' aanvullende ISBN-bronopvragen? Alleen gratis ingestelde diensten zijn toegestaan.'))return;
       busy=true;updateStart();
-      try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,limits:chosen});feedback.textContent='Onderzoeksopdracht opgeslagen.';}
+      try{await request(base+'/start',{confirm:true,bookId:book.id,revision:book.revision,limits:chosen,...(debug?{debug:true}:{})});feedback.textContent='Onderzoeksopdracht opgeslagen.';}
       catch(error){feedback.textContent=error.message||'Onderzoek starten mislukt.';}
       finally{busy=false;await refresh();}
-    });
+    }
+    start.addEventListener('click',()=>startResearch(false));
+    debugStart.addEventListener('click',()=>startResearch(true));
     return {panel,refresh};
   }
 
