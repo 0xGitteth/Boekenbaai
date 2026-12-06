@@ -191,3 +191,50 @@ Opt-in: voeg aan de bestaande serverconfiguratie BOEKENBAAI_AI_RESEARCH_CONFIG e
 - De regressietest simuleert twee onafhankelijke providerantwoorden, controleert de identieke bronset, feitelijke correctie, behoud en onzekerheid, aanvullingen, ongeldige review en één-verzoeklimiet. Dit bewijst de technische workflow na geslaagde CI, niet de werkelijke inhoudelijke modelkwaliteit. Geen bulkverrijking of automatische toepassing op basis van deze proef.
 
 Een derde beoordelaar of aanvullend onderzoek blijft een latere optionele uitbreiding, pas na beoordeling van de meerwaarde van twee modellen.
+
+
+## Cloudflare Workers AI — structurele gratis tekstintegratie (6 december 2026)
+
+Cloudflare Workers AI Free levert een gedeelde allocatie van 10.000 neurons per UTC-dag. Betaald gebruik, prepaid AI Gateway en modellen met verplichte betaling zijn niet toegestaan. Geen upgrade naar Workers Paid. Controleer de werkelijke accountinstellingen voordat `freeOnlyVerified` én `workersFreeVerified` op true worden gezet.
+
+Officiële referenties, gecontroleerd op 6 december 2026:
+- https://developers.cloudflare.com/workers-ai/platform/pricing/
+- https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/
+- https://developers.cloudflare.com/workers-ai/get-started/rest-api/
+- https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/
+- https://developers.cloudflare.com/workers-ai/platform/data-usage/
+
+De coördinator reserveert voor elk toegestaan tekstmodel het maximum van de gepubliceerde input- en output-neurontarieven maal de conservatieve totale tokenreservering, afgerond naar boven. Geen terugbetaling voor kortere antwoorden, cachekorting of mislukte requests. Alle modellen delen één duurzame Cloudflare-ledger met unit neurons. Het historische interne veld tokens blijft voor compatibiliteit de accounting units bevatten; in het beheerpaneel worden de eenheden en de aparte modeltokens expliciet onderscheiden. Een eventueel oude Cloudflare-ledger in tokens wordt geweigerd, niet automatisch gereset. De provider moet gratis verwerking zelf blijven afdwingen; lokale reserveringen zijn geen meting van andere apps op hetzelfde account.
+
+Eerste kandidaat: Gemma 4 26B A4B als inhoudelijke beoordelaar naast Groq GPT-OSS 120B. GLM 4.7 Flash, Qwen3 30B, Qwen3.8 27B en beide GPT-OSS-modellen staan als afzonderlijke tekstkandidaten op de prijslijst; hercontroleer beschikbaarheid bij modelwisselingen. Geen Cloudflare-visieverzoeken tot beeldaccounting en output afzonderlijk getest zijn. Voor de eerste productieproef uitsluitend openbare boekinformatie, geen leerlingverkeer.
+
+Voeg onderstaande entry toe aan de **bestaande** ai-array; vervang niet de bestaande Groq/Tavily-configuratie. Dit is een uitgeschakeld voorbeeld; vervang de account-ID door de werkelijke ID en activeer pas na controle. API-token uitsluitend als private Sliplane-omgevingsvariabele BOEKENBAAI_CLOUDFLARE_API_KEY (Workers AI-rechten op het gekozen account). Geen API-token in JSON of GitHub. Het reviewer-object pas toevoegen wanneer de entry geldig en actief is.
+
+```json
+{
+  "id": "cloudflare",
+  "enabled": false,
+  "freeOnlyVerified": false,
+  "workersFreeVerified": false,
+  "quotaAccount": "boekenbaai-cloudflare-account",
+  "accountId": "VERVANG_DOOR_ACCOUNT_ID",
+  "models": ["@cf/google/gemma-4-26b-a4b-it"],
+  "limits": {
+    "requestsPerMinute": 2,
+    "requestsPerDay": 100,
+    "requestsPerMonth": 3000,
+    "tokensPerMinute": 2000,
+    "tokensPerDay": 9000,
+    "tokensPerMonth": 270000
+  }
+}
+```
+
+Voeg op rootniveau van de bestaande JSON toe:
+```json
+"reviewer": {"provider":"cloudflare","model":"@cf/google/gemma-4-26b-a4b-it"}
+```
+
+Lokale maxima zijn 9.000 neurons per dag en 270.000 per maand, bewust onder de gratis providerallocatie. De werkelijk haalbare capaciteit hangt af van de lengte van de kaarten, prompt en bronset en van werkelijk gebruik. Geen belofte van onbeperkt gratis verkeer. Bij quotumtekort blijft het oorspronkelijke concept beschikbaar zoals protocol 16 voorschrijft.
+
+Vervolg: verifieer Free-account, modelrechten en exacte productiecommit; voer eerst een begrensde proef op de oorspronkelijke privé bewaarde Pizzamaffia-bronnen uit indien replay beschikbaar is, daarna één gecombineerde proef met maximaal twee AI-verzoeken, twee Tavily-verzoeken, vier bronpogingen, geen automatische toepassing en tijdelijke debugopname. Beoordeel correcte relaties, ontbrekende bronsteun, paginatal en leesniveau, behoud correcte samenvatting, nieuwe fouten en gemeten accountverbruik. Pas na geslaagde inhoudelijke beoordeling uitbreiden naar meerdere modellen of boeken. De replay van de oude debugopname is nog geen productiefunctionaliteit. Geen live providerverzoeken uitgevoerd door deze PR.
