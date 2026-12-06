@@ -587,6 +587,56 @@ async function main(){
     return {ok:true,value};
   }}});
   assert.equal(mixedResponse.ok,true);
+  // Protocol-12 production trace reproduced three quoteMismatch decisions.
+  // Synthetic passages reproduce that exact punctuation pattern without
+  // committing the private trace or copying its source text into the repo.
+  const typographyEvidence=prepareEvidence(book,[
+    {confidence:'candidate',sourceKind:'candidate_page',sourceUrl:'https://example.org/typography-a',
+      researchText:'Testboek - Testauteur. Lina ziet een conflict over familie-eer. De twee families voeren een pizza-oorlog. Lina helpt haar vriendin.'},
+    {confidence:'candidate',sourceKind:'search_fragment',searchProvider:'tavily',sourceUrl:'https://example.org/typography-b',
+      researchText:'Testboek ‑ Testauteur. De familie‑eer speelt een grote rol. De ruzie eindigt na een gesprek.'},
+  ]);
+  assert.equal(typographyEvidence.length,2);
+  const a=typographyEvidence[0].id,b=typographyEvidence[1].id;
+  const typographyOutput={assessments:[
+    {sourceId:a,match:'same_work',quality:'substantive',identityQuote:'Testboek ‑ Testauteur'},
+    {sourceId:b,match:'same_work',quality:'substantive',identityQuote:'Testboek - Testauteur'}
+  ],claims:[
+    {type:'summary',relevance:'central',label:'Samenvatting van het verhaal',sourceId:a,quote:'De twee families voeren een pizza‑oorlog.'},
+    {type:'theme',relevance:'important',label:'Familie-eer',sourceId:a,quote:'familie‑eer'},
+    {type:'character',relevance:'central',label:'Lina helpt haar vriendin tijdens het conflict.',sourceId:a,quote:'Lina ziet een conflict over familie‑eer en helpt haar vriendin.'},
+    {type:'conflict',relevance:'central',label:'Pizza-oorlog tussen families',sourceId:a,quote:'De twee families voeren een pizza‑oorlog.'},
+    {type:'setting',relevance:'present',label:'Twee families',sourceId:a,quote:'De twee families'}
+  ]};
+  const typoCounts={},typoTrace={claims:[],assessments:[]};
+  const {validateAnalysisOutput}=require('../book-research-knowledge');
+  const typoResult=validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:typographyOutput,diagnostics:typoCounts,trace:typoTrace});
+  assert.equal(typoResult.length,3);
+  assert.deepEqual(typoTrace.claims.map(x=>x.reasons[0]),['invalidContent','accepted','quoteMismatch','accepted','accepted']);
+  assert.equal(typoCounts.quoteMismatch,1);assert.equal(typoCounts.candidateMatched,2);
+  assert.equal(typoCounts.summaryRejected,1);
+  // Both source and quote can use either hyphen; supplementary evidence
+  // must still match a single continuous passage. En/em dash is not a hyphen.
+  const goodSummary={type:'summary',relevance:'central',label:'Twee families raken in conflict over hun familie-eer. Na een gesprek eindigt de ruzie.',sourceId:a,
+    quote:'De twee families voeren een pizza‐oorlog.',support:[{sourceId:b,quote:'De familie-eer speelt een grote rol. De ruzie eindigt na een gesprek.'}]};
+  const supported=validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:{assessments:typographyOutput.assessments,claims:[goodSummary]}});
+  assert.equal(supported.length,1);assert.equal(supported[0].support.length,1);
+  for(const falseQuote of ['pizza–oorlog','pizza—oorlog','pizzaoorlog','pizza - oorlog']){
+    assert.equal(validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:{assessments:typographyOutput.assessments,claims:[{...goodSummary,quote:falseQuote}]}}),null);
+  }
+  assert.equal(validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:{assessments:typographyOutput.assessments,claims:[{...goodSummary,support:[{sourceId:b,quote:'familie-eer eindigt na een gesprek'}]}]}}),null);
+  const actualPrompt=await analyzeBook({book,pages:sixPages,maxInputBytes:3800,coordinator:{ask:async task=>{
+    const example=task.system.match(/Fictief voorbeeld \(niet kopiëren\): (.*?)\. label is de eigenlijke informatie/);
+    assert.ok(example);
+    const parsed=JSON.parse(example[1]);
+    assert.ok(validClaimContent(parsed.claims[0]));
+    assert.notEqual(parsed.claims[0].label,parsed.claims[0].quote);
+    assert.match(task.system,/other_work alleen bij bewijs van ander werk of vervolg/);
+    assert.match(task.system,/aaneengesloten fragment/);
+    assert.ok(task.maxOutputTokens>=2800);
+    return {ok:false,status:'test_only'};
+  }}});
+  assert.equal(actualPrompt.ok,false);
   const provisional=prepareEvidence(book,[generic]);
   const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
   assert.equal(proposals(book,provisional,unassessed),null);

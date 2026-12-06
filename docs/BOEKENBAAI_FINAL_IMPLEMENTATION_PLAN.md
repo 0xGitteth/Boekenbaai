@@ -101,3 +101,7 @@ Uitvoerruimte voldoende bij twee titels; 23 rijen afgewezen op veldcontrole, gee
 
 ### Diagnose vóór de volgende productieproef
 PR #468 bevat ook een expliciet ingeschakelde tijdelijke debugopname van één tekstproef. Leg daadwerkelijke aanvraag, broncorpus, antwoord, normalisatie, afwijzingen per rij en resultaat vast om de lokale validator zonder nieuwe AI- of zoekverzoeken te kunnen reproduceren. Alleen startende beheerder, 30 minuten servergeheugen, wisbaar, geen permanente opslag. Houd de volgende live proef beperkt tot één titel. Bij een mislukking eerst de opname analyseren en offline reproduceren voordat een nieuwe wijziging of live proef wordt voorgesteld.
+
+
+### Vervolg diagnostische productieproef PR #468 (6 december 2026)
+Eerste geldige opgeslagen voorstel en betrouwbare debugopname. Reproductie van de vijf beslissingen op de bewaarde uitvoer toont dat typografische koppeltekens twee geldige broncitaten deden afvallen. Protocol 13: beperkte Unicode-normalisatie voor alle citaatcontroles, voorbeeld met echte samenvattingstekst en expliciete werkidentiteit. Geen private trace in repository. Inhoudelijke kwaliteit (samenvatting, natuurlijk Nederlands, correcte bronidentiteit) blijft acceptatiepunt; een geaccepteerd voorstel alleen is niet voldoende voor automatische verrijking. Volgende productieproef met debug eerst één titel, zonder hogere budgetten.
