@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {validConfig,reserve,createCoordinator}=require('../book-ai-coordinator');
+const {neuronReservation,validConfig,reserve,createCoordinator,publicStatus}=require('../book-ai-coordinator');
 const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,readResearchCandidate}=require('../book-brave-fetch');
 const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
 const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
@@ -36,7 +36,26 @@ async function main(){
   assert.equal(reserve(restored,c,{tokens:100,now:Date.UTC(2027,0,1)}).ok,true);
 
   const state={}, calls=[];
-  const cf={...config('cloudflare'),accountId:'a'.repeat(32),models:['@cf/test/model']};
+  const gemma='@cf/google/gemma-4-26b-a4b-it',glm='@cf/zai-org/glm-4.7-flash';
+  const cf={...config('cloudflare'),accountId:'a'.repeat(32),workersFreeVerified:true,models:[gemma,glm],
+    limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:500,tokensPerDay:500,tokensPerMonth:1000}};
+  assert.equal(validConfig(cf),true);
+  assert.equal(validConfig({...cf,workersFreeVerified:false}),false);
+  assert.equal(validConfig({...cf,models:['@cf/zai-org/glm-5.3']}),false);
+  assert.equal(validConfig({...cf,models:['@cf/test/model']}),false);
+  assert.equal(validConfig({...cf,limits:{...cf.limits,tokensPerDay:10001}}),false);
+  assert.equal(validConfig({...cf,visionModels:[gemma],visionInputTokenCeiling:1000}),false);
+  assert.equal(neuronReservation(gemma,10000),273);
+  assert.equal(neuronReservation(glm,10000),364);
+  assert.equal(publicStatus({},cf).unit,'neurons');
+  const shared={};
+  assert.equal(reserve(shared,cf,{tokens:10000,model:gemma,now:time}).tokens,273);
+  assert.equal(reserve(shared,cf,{tokens:10000,model:glm,now:time+60000}).status,'quota');
+  assert.equal(shared.aiResearchQuota.cloudflare.day.tokens,273);
+  assert.equal(shared.aiResearchQuota.cloudflare.unit,'neurons');
+  assert.equal(reserve(shared,cf,{tokens:10000,model:glm,now:time+86400000}).tokens,364);
+  const old=structuredClone(shared);old.aiResearchQuota.cloudflare.unit='tokens';
+  assert.equal(reserve(old,cf,{tokens:1000,model:gemma,now:time+86400001}).status,'invalid_ledger');
   const coordinator=createCoordinator({providers:[c,cf],commit:async fn=>fn(state),now:()=>time,
     fetchImpl:async(url,options)=>{
       calls.push({url,body:JSON.parse(options.body)});
@@ -46,8 +65,11 @@ async function main(){
     }});
   const result=await coordinator.ask({system:'test',input:'public metadata',validate:x=>x.ok?x:null});
   assert.equal(result.ok,true);assert.equal(result.provider,'cloudflare');assert.equal(calls.length,2);
-  assert.deepEqual(result.metrics.map(x=>[x.provider,x.model,x.status,x.reportedTokens]),[['groq','test-model','rate_limited',null],['cloudflare','@cf/test/model','ok',30]]);
+  assert.deepEqual(result.metrics.map(x=>[x.provider,x.model,x.status,x.reportedTokens]),[['groq','test-model','rate_limited',null],['cloudflare',gemma,'ok',30]]);
   assert.ok(result.metrics.every(x=>x.reservedTokens>=30&&x.elapsedMs>=0));
+  assert.equal(result.metrics[1].accountingUnit,'neurons');
+  assert.equal(result.metrics[1].reservedUnits,neuronReservation(gemma,result.metrics[1].reservedTokens));
+  assert.equal(state.aiResearchQuota.cloudflare.day.tokens,result.metrics[1].reservedUnits);
   assert.ok(!JSON.stringify(result.metrics).includes('mock-only'));
   assert.equal(calls[0].body.max_completion_tokens,1000);assert.equal(calls[1].body.max_tokens,1000);
   assert.ok(!JSON.stringify(state).includes('mock-only'));
