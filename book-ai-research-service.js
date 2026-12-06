@@ -632,6 +632,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         return await commit(db=>finishJob(db,claim.job,result,now()));
       }
       const reviewer=reviewEnabled?createCoordinator({providers:reviewProviders,commit,fetchImpl,now,reserveGate:gate('ai'),onDebug:debugEnabled?event=>debug.capture(claim.job.id,claim.job.actorId,{...event,phase:'editorial_review'}):null}):null;
+      const visionCoordinator=reviewEnabled?createCoordinator({providers:settings.ai,commit,fetchImpl,now,reserveGate:gate('ai')}):coordinator;
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
       // Look up only missing checks, through the same gate as the existing
       // enrichment worker. Count each ISBN lookup before making it; retries
@@ -686,7 +687,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
             continue;
           }
           if(!visionEnabled)continue;
-          const vision=await assessVision(claim.book,buffer,coordinator);
+          const vision=await assessVision(claim.book,buffer,visionCoordinator);
           if(vision.ok){
             if(!await commit(db=>finishCoverVision(db,claim.job,candidate.id,assessment.contentHash,vision,now())))break;
             if((settings.autoCover===true||pairEnabled)&&vision.value.visualStatus==='consistent_front'&&!vision.value.flags.length)
@@ -716,7 +717,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
           let current=null;
           try{current=readCoverBuffer(baseline.localUrl);}catch{}
           if(current&&measureCover(current).contentHash===baseline.hash){
-            const result=await compareCoverPair(book,current,verifiedBuffers.get(choice.id).buffer,coordinator);
+            const result=await compareCoverPair(book,current,verifiedBuffers.get(choice.id).buffer,visionCoordinator);
             if(result.ok){
               coverComparison={...result.comparison,candidateId:choice.id};
               const upgrade=safeUpgradeChoice(db,store(db),book,coverComparison);
