@@ -388,12 +388,12 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           item.append(make('p','hint','Modelbenchmark: '+job.benchmark.provider+' · '+job.benchmark.model),
             make('p','hint','Bronnen: '+job.benchmark.sourceCount+' · Protocol '+job.benchmark.version+' · Vergelijkcode: '+job.benchmark.evidenceHash+' · Geen automatische verwerking.'));
           const metric=job.result?.benchmarkMetrics?.[0];
-          if(metric)item.append(make('p','hint','Resultaat: '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
+          if(metric)item.append(make('p','hint','Resultaat: '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
           if(job.error==='benchmark_evidence_changed')item.append(make('p','hint','De opgeslagen bronnen zijn gewijzigd. Er is geen AI-verzoek uitgevoerd.'));
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
         for(const metric of job.result?.analysisMetrics||[]){
-          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
+          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
         }
         const editorial=job.result?.editorialReview;
         if(editorial){
@@ -578,7 +578,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(data.auto)providers.append(make('p','hint','Automatische toepassing: '+Object.entries(data.auto).map(([k,v])=>({knowledge:'kennis',edition:'editie',cover:'omslag',coverUpgrade:'omslagverbetering'}[k]||k)+': '+(v?'aan':'uit')).join(' · ')));
         for(const p of [...(data.providers||[]),...(data.searchProviders||[])]){
           if(!p.limits)continue;
-          providers.append(make('p','hint',p.provider+' · Verzoeken per minuut/dag/maand: '+[p.limits.requestsPerMinute,p.limits.requestsPerDay,p.limits.requestsPerMonth].join(' / ')+' · '+(p.unit==='credits'?'Credits':p.unit==='microdollars'?'Microdollars':'Tokens')+' per minuut/dag/maand: '+[p.limits.tokensPerMinute,p.limits.tokensPerDay,p.limits.tokensPerMonth].join(' / ')));
+          providers.append(make('p','hint',p.provider+' · Verzoeken per minuut/dag/maand: '+[p.limits.requestsPerMinute,p.limits.requestsPerDay,p.limits.requestsPerMonth].join(' / ')+' · '+(p.unit==='credits'?'Credits':p.unit==='microdollars'?'Microdollars':p.unit==='neurons'?'Neurons':'Tokens')+' per minuut/dag/maand: '+[p.limits.tokensPerMinute,p.limits.tokensPerDay,p.limits.tokensPerMonth].join(' / ')));
         }
         form.hidden=!data.enabled;batchPanel.hidden=!data.enabled;batchCount.max=String(data.maxBatch||20);
         renderBenchmarkModels();renderBooks();renderJobs();renderBatch();
