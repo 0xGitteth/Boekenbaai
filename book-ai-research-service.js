@@ -554,7 +554,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     }
     const chosen=benchmark?BENCHMARK_LIMITS:limitsFor(input?.limits);
     const capture=input?.debug===true;
-    if(capture&&(benchmark||!chosen||chosen.maxAiRequests!==1||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
+    if(capture&&(benchmark||!chosen||(chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&settings.reviewer))||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
       ||settings.autoKnowledge===true||settings.autoEdition===true||settings.autoCover===true||settings.autoCoverUpgrade===true))
       return {ok:false,status:'debug_requires_single_manual_trial'};
     const result=await commit(db=>paused()?{ok:false,status:'paused'}:enqueue(db,{actorId,bookId:input?.bookId,
