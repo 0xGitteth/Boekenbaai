@@ -90,6 +90,31 @@ async function main(){
   assert.equal(failedModel.metrics[0].errorType,'invalid_request_error');
   assert.equal(failedModel.metrics[0].validationCounts.failedGenerationNotJson,1);
   assert.ok(!JSON.stringify(failedModel).includes('PRIVATE_'));
+  // A failed JSON generation is available only in the explicitly armed,
+  // owner-scoped memory trace. Expiry, deletion and bounds are enforced.
+  const {createResearchDebug}=require('../book-ai-research-debug');
+  let debugNow=time;
+  const debug=createResearchDebug({now:()=>debugNow,secrets:['SECRET_PROVIDER_TEST']});
+  debug.arm('debug-job','owner');
+  const debugDb={};
+  const debugCoordinator=createCoordinator({providers:[c],commit:async fn=>fn(debugDb),now:()=>time,
+    onDebug:event=>debug.capture('debug-job','owner',event),
+    fetchImpl:async()=>new Response(JSON.stringify({error:{type:'invalid_request_error',code:'json_validate_failed',message:'PRIVATE_ERROR_BODY',failed_generation:'not json SECRET_PROVIDER_TEST'}}),{status:400})});
+  const debugFailure=await debugCoordinator.ask(task);
+  assert.equal(debugFailure.ok,false);
+  const debugResult=debug.read('debug-job','owner');
+  assert.equal(debugResult.events.find(x=>x.stage==='rejected_generation').content,'not json [REDACTED_PROVIDER_KEY]');
+  assert.ok(!JSON.stringify(debugResult).includes('PRIVATE_ERROR_BODY'));
+  assert.ok(!JSON.stringify(debugFailure).includes('not json'));
+  assert.ok(!JSON.stringify(debugDb).includes('not json'));
+  assert.equal(debug.read('debug-job','another-admin'),null);
+  debug.capture('wrong-job','owner',{stage:'response',content:'WRONG_JOB'});
+  assert.ok(!JSON.stringify(debug.read('debug-job','owner')).includes('WRONG_JOB'));
+  debug.capture('debug-job','owner',{stage:'response',content:'x'.repeat(2*1024*1024)});
+  assert.equal(debug.status('owner').truncated,true);
+  debugNow+=30*60*1000;
+  assert.equal(debug.read('debug-job','owner'),null);
+  assert.equal(debug.status('owner'),null);
   const truncatedDb={};
   const truncated=await createCoordinator({providers:[c],commit:async fn=>fn(truncatedDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({usage:{total_tokens:250,completion_tokens:200,completion_tokens_details:{reasoning_tokens:170}},choices:[{finish_reason:'length',message:{content:'{"ok":true'}}]}))}).ask(task);
   assert.equal(truncated.ok,false);

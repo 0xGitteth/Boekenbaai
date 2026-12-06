@@ -139,7 +139,8 @@ async function main(){
   const replay=validateAnalysisOutput({...requestEvent.context,value:JSON.parse(responseEvent.content),diagnostics:replayCounts,trace:replayTrace});
   assert.deepEqual(replay,debugTrace.events.find(x=>x.stage==='result').accepted);
   assert.deepEqual(replayCounts,validationEvent.diagnostics);
-  assert.deepEqual(replayTrace,validationEvent.trace);
+  // The debug transport is JSON: undefined fields are intentionally omitted.
+  assert.deepEqual(JSON.parse(JSON.stringify(replayTrace)),validationEvent.trace);
   assert.ok(!JSON.stringify(debugTrace).includes('mock-ai'));
   assert.ok(!JSON.stringify(combinedDb.aiBookResearch).includes('debugContext'));
   assert.equal(combinedService.clearDebug({jobId:traceId},actor).ok,true);

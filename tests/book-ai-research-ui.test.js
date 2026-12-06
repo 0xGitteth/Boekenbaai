@@ -19,7 +19,7 @@ async function main(){
   const job={id:'job',title:book.title,author:book.author,state:'review',limits:{maxSearchRequests:4,maxAiRequests:4},used:{search:2,ai:1},
     reviewRevision:'review',approvedIds:[],result:{sourceCount:1,claims:[{id:'claim',type:'subject',label:'Paarden',scope:'work',sourceUrl:'https://example.org/book'}]}};
   let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],benchmarkModels:[{provider:'groq',model:'test'}],books:[book],jobs:[job]};
-  const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
+  const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/debug/read'))return {ok:true,trace:{events:[{stage:'response',content:'<script>untrusted text</script>'}]}};if(url.endsWith('/debug/clear')){delete info.debug;return {ok:true};}if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
   const make=(tag,cls='',text='')=>new Node(tag,cls,text);
   const button=(label,cls)=>{const n=make('button',cls,label);n.type='button';return n;};
   const factory=new Function('make','button','request','document','window','setTimeout','clearTimeout',code.slice(start,end)+'\nreturn mountAIResearchTrial;');
@@ -37,6 +37,14 @@ async function main(){
   assert.equal(debugButton.disabled,false);
   await debugButton.fire('click');
   assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.debug,true);
+  info.debug={jobId:'job',available:true};await ui.refresh();
+  await all(root).find(n=>n.textContent==='Debuggegevens bekijken').fire('click');
+  const debugOutput=all(root).find(n=>n['aria-label']==='Tijdelijke AI-debuggegevens (JSON)');
+  assert.equal(debugOutput.hidden,false);assert.equal(debugOutput.readOnly,true);
+  assert.ok(debugOutput.value.includes('<script>untrusted text</script>'));
+  await all(root).find(n=>n.textContent==='Debuggegevens wissen').fire('click');
+  assert.equal(debugOutput.value,'');
+  assert.equal(all(root).find(n=>n['aria-label']==='Tijdelijke AI-debuggegevens (JSON)'),undefined);
   const modelSelect=all(root).find(n=>n['aria-label']==='AI-model voor benchmark');
   modelSelect.value=JSON.stringify(['groq','test']);await modelSelect.fire('change');
   const benchStart=all(root).find(n=>n.textContent==='Modelbenchmark starten');assert.equal(benchStart.disabled,false);
