@@ -88,12 +88,22 @@ async function run(){
     assert.deepEqual(benchmark.used,{ai:1,search:0,pages:0,covers:0,isbn:0});
     assert.equal(calls().length,1);assert.equal(calls()[0].model,'mock-model');
     assert.equal((await call(base+'/approve','POST',{confirm:true,jobId:benchmark.id,revision:benchmark.reviewRevision,claimIds:[benchmark.result.claims[0].id]},token)).status,409);
-    const regular=await call(base+'/start','POST',{confirm:true,bookId:target.id,revision:target.revision,
+    const regular=await call(base+'/start','POST',{confirm:true,debug:true,bookId:target.id,revision:target.revision,
       limits:{maxQueries:1,maxPages:1,maxAiRequests:1,maxSearchRequests:1,maxCoverCandidates:0,maxIsbnLookups:0}},token);
     assert.equal(regular.status,200,JSON.stringify(regular.data));
     const result=await terminal(token,regular.data.job.id);
     assert.equal(result.state,'review',JSON.stringify(result));assert.equal(result.used.search,1);assert.equal(result.used.ai,1);
     assert.equal(calls().length,3);assert.ok(calls()[1].endpoint.includes('tavily'));
+    assert.equal((await call(base+'/debug/read','POST',{jobId:result.id},teacherToken)).status,403);
+    assert.equal((await call(base+'/debug/read','POST',{jobId:result.id},token,'https://unrelated.example')).status,403);
+    const traceResponse=await fetch(origin+base+'/debug/read',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',Origin:origin},body:JSON.stringify({jobId:result.id})});
+    assert.equal(traceResponse.status,200);assert.match(traceResponse.headers.get('cache-control'),/no-store/);
+    const trace=await traceResponse.json();
+    assert.ok(trace.trace.events.some(x=>x.stage==='request'));
+    assert.ok(trace.trace.events.some(x=>x.stage==='response'));
+    assert.ok(!JSON.stringify(trace).includes('mock-http-groq'));
+    assert.equal((await call(base+'/debug/clear','POST',{jobId:result.id},token)).status,200);
+    assert.equal((await call(base+'/debug/read','POST',{jobId:result.id},token)).status,404);
     const approval={confirm:true,jobId:result.id,revision:result.reviewRevision,claimIds:[result.result.claims[0].id]};
     assert.equal((await call(base+'/approve','POST',approval,teacherToken)).status,403);
     assert.equal((await call(base+'/approve','POST',approval,token,'https://unrelated.example')).status,403);

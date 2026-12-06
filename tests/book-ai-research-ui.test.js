@@ -19,7 +19,7 @@ async function main(){
   const job={id:'job',title:book.title,author:book.author,state:'review',limits:{maxSearchRequests:4,maxAiRequests:4},used:{search:2,ai:1},
     reviewRevision:'review',approvedIds:[],result:{sourceCount:1,claims:[{id:'claim',type:'subject',label:'Paarden',scope:'work',sourceUrl:'https://example.org/book'}]}};
   let info={enabled:true,providers:[{provider:'groq'}],searchProviders:[{provider:'tavily'}],benchmarkModels:[{provider:'groq',model:'test'}],books:[book],jobs:[job]};
-  const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
+  const request=async(url,body)=>{calls.push({url,body});if(url.endsWith('/debug/read'))return {ok:true,trace:{events:[{stage:'response',content:'<script>untrusted text</script>'}]}};if(url.endsWith('/debug/clear')){delete info.debug;return {ok:true};}if(url.endsWith('/batch/preview'))return {ok:true,maxBooks:body.maxBooks,limits:body.limits,books:[{bookId:book.id,title:book.title,author:book.author}],totals:body.limits,remaining:0,revision:'batch-plan'};return body?{ok:true}:info;};
   const make=(tag,cls='',text='')=>new Node(tag,cls,text);
   const button=(label,cls)=>{const n=make('button',cls,label);n.type='button';return n;};
   const factory=new Function('make','button','request','document','window','setTimeout','clearTimeout',code.slice(start,end)+'\nreturn mountAIResearchTrial;');
@@ -33,6 +33,18 @@ async function main(){
   await go.fire('click');
   const posted=calls.find(c=>c.url.endsWith('/start'));
   assert.deepEqual(posted.body,{confirm:true,bookId:'book',revision:'rev',limits:{maxQueries:2,maxSearchRequests:2,maxAiRequests:1,maxPages:4,maxCoverCandidates:0,maxIsbnLookups:0}});
+  const debugButton=all(root).find(n=>n.textContent==='AI-proef starten met debug');
+  assert.equal(debugButton.disabled,false);
+  await debugButton.fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.debug,true);
+  info.debug={jobId:'job',available:true};await ui.refresh();
+  await all(root).find(n=>n.textContent==='Debuggegevens bekijken').fire('click');
+  const debugOutput=all(root).find(n=>n['aria-label']==='Tijdelijke AI-debuggegevens (JSON)');
+  assert.equal(debugOutput.hidden,false);assert.equal(debugOutput.readOnly,true);
+  assert.ok(debugOutput.value.includes('<script>untrusted text</script>'));
+  await all(root).find(n=>n.textContent==='Debuggegevens wissen').fire('click');
+  assert.equal(debugOutput.value,'');
+  assert.equal(all(root).find(n=>n['aria-label']==='Tijdelijke AI-debuggegevens (JSON)'),undefined);
   const modelSelect=all(root).find(n=>n['aria-label']==='AI-model voor benchmark');
   modelSelect.value=JSON.stringify(['groq','test']);await modelSelect.fire('change');
   const benchStart=all(root).find(n=>n.textContent==='Modelbenchmark starten');assert.equal(benchStart.disabled,false);
@@ -51,10 +63,11 @@ async function main(){
   info={...info,buildCommit:'a'.repeat(40),auto:{knowledge:false,edition:false,cover:false,coverUpgrade:false},
     providers:[{provider:'groq',limits:{requestsPerMinute:1,requestsPerDay:12,requestsPerMonth:48,tokensPerMinute:8000,tokensPerDay:96000,tokensPerMonth:384000}}],
     jobs:[{...job,result:{...job.result,fragmentSourceCount:1,sourceDiagnostics:[{url:'https://example.org/blocked',stage:'page',reason:'not_html',httpStatus:403}],claims:[{...job.result.claims[0],sourceKind:'search_fragment'}]}}]};
-  info.jobs[0].result.analysisMetrics=[{model:'openai/gpt-oss-120b',status:'output_limit',reportedTokens:2200,reservedTokens:8000,httpStatus:200,maxOutputTokens:1800,completionTokens:1800,reasoningTokens:1100,finishReason:'length',validationCounts:{quoteMismatch:2}}];
+  info.jobs[0].result.analysisMetrics=[{model:'openai/gpt-oss-120b',status:'output_limit',reportedTokens:2200,reservedTokens:8000,httpStatus:200,maxOutputTokens:1800,completionTokens:1800,reasoningTokens:1100,finishReason:'length',validationCounts:{quoteMismatch:2,invalidFields:1,invalidClaimQuote:1,candidateAssessmentDuplicate:1}}];
   info.jobs.push({id:'benchmark',title:book.title,author:book.author,state:'complete',limits:{maxSearchRequests:0,maxAiRequests:1},used:{search:0,ai:1},benchmark:{provider:'groq',model:'test',sourceCount:2,version:8,evidenceHash:'b'.repeat(64)},result:{benchmarkMetrics:[{status:'provider_error',elapsedMs:1000,reportedTokens:null,reservedTokens:6500,httpStatus:400,errorCode:'json_validate_failed',maxOutputTokens:2800}],claims:[]}});
   await ui.refresh();
   assert.ok(all(root).some(n=>n.textContent.includes('HTTP 200')&&n.textContent.includes('Uitvoer: 1800 / 1800 tokens')&&n.textContent.includes('Redeneertokens: 1100')&&n.textContent.includes('Citaat niet gevonden: 2')));
+  assert.ok(all(root).some(n=>n.textContent.includes('Ongeldig citaatveld: 1')&&n.textContent.includes('Dubbele bronbeoordeling: 1')));
   assert.ok(all(root).some(n=>n.textContent.includes('HTTP 400')&&n.textContent.includes('json_validate_failed')));
   assert.ok(all(root).some(n=>n.textContent.includes('Protocol 8')&&n.textContent.includes('b'.repeat(64))));
   assert.ok(all(root).some(n=>n.textContent.includes('Live commit: '+info.buildCommit)));
