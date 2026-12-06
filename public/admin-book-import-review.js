@@ -374,7 +374,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         if(Number.isInteger(metric.inputBytes))parts.push('Invoer: '+metric.inputBytes+' bytes');
         if(metric.responseFormat)parts.push('Formaat: '+metric.responseFormat);
         const rejects=metric.validationCounts||{};
-        for(const [key,label] of Object.entries({jsonSyntax:'Ongeldige JSON-syntaxis',failedGenerationJson:'Afgewezen uitvoer bevat geldige JSON',failedGenerationNotJson:'Afgewezen uitvoer bevat ongeldige JSON',invalidEnvelope:'Ongeldig antwoord',invalidFields:'Ongeldige velden (voorstellen)',invalidClaimRow:'Ongeldige voorstelstructuur',invalidClaimType:'Ongeldig informatietype',invalidClaimRelevance:'Ongeldige relevantie',invalidClaimLabel:'Ongeldige inhoudstekst',invalidClaimQuote:'Ongeldig citaatveld',invalidClaimSourceId:'Ongeldige bron-ID',invalidCitationShape:'Ongeldige citaatstructuur',invalidAssessmentEnvelope:'Bronbeoordelingen ontbreken of zijn ongeldig',invalidAssessmentRow:'Ongeldige bronbeoordeling',candidateAssessmentUnknownSource:'Beoordeling voor onbekende bron',candidateAssessmentDuplicate:'Dubbele bronbeoordeling',candidateAssessmentInvalidMatch:'Ongeldig identiteitsoordeel',candidateAssessmentInvalidQuality:'Ongeldig kwaliteitsoordeel',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden',invalidContent:'Ongeldige inhoud',summaryRejected:'Samenvatting afgewezen',summaryMissing:'Geen samenvatting voorgesteld',candidateMatched:'Kandidaatbronnen passend volgens AI',candidateOtherWork:'Ander boek',candidateUncertain:'Werk onzeker',candidateUnusable:'Bron onvoldoende bruikbaar',candidateAssessmentMissing:'Bronbeoordeling ontbreekt',candidateIdentityMismatch:'Identiteitscitaat niet gevonden',candidateClaimRejected:'Voorstel uit niet-bevestigde kandidaatbron',invalidSupport:'Aanvullend broncitaat ongeldig'})){
+        for(const [key,label] of Object.entries({jsonSyntax:'Ongeldige JSON-syntaxis',failedGenerationJson:'Afgewezen uitvoer bevat geldige JSON',failedGenerationNotJson:'Afgewezen uitvoer bevat ongeldige JSON',invalidEnvelope:'Ongeldig antwoord',synthesisProposed:'Inhoudelijke AI-voorstellen',draftWithoutSources:'Voorstel zonder bronverwijzing',draftPartialSources:'Onvolledige bronverwijzing',unmappedField:'Onbekend veld (overige informatie)',draftShortened:'Ingekort concept',excludedSourcesOnly:'Alleen uitgesloten bronnen',editionFieldIgnored:'Editieveld niet overgenomen',invalidFields:'Ongeldige velden (voorstellen)',invalidClaimRow:'Ongeldige voorstelstructuur',invalidClaimType:'Ongeldig informatietype',invalidClaimRelevance:'Ongeldige relevantie',invalidClaimLabel:'Ongeldige inhoudstekst',invalidClaimQuote:'Ongeldig citaatveld',invalidClaimSourceId:'Ongeldige bron-ID',invalidCitationShape:'Ongeldige citaatstructuur',invalidAssessmentEnvelope:'Bronbeoordelingen ontbreken of zijn ongeldig',invalidAssessmentRow:'Ongeldige bronbeoordeling',candidateAssessmentUnknownSource:'Beoordeling voor onbekende bron',candidateAssessmentDuplicate:'Dubbele bronbeoordeling',candidateAssessmentInvalidMatch:'Ongeldig identiteitsoordeel',candidateAssessmentInvalidQuality:'Ongeldig kwaliteitsoordeel',unknownSource:'Onbekende bron',quoteMismatch:'Citaat niet gevonden',invalidContent:'Ongeldige inhoud',summaryRejected:'Samenvatting afgewezen',summaryMissing:'Geen samenvatting voorgesteld',candidateMatched:'Kandidaatbronnen passend volgens AI',candidateOtherWork:'Ander boek',candidateUncertain:'Werk onzeker',candidateUnusable:'Bron onvoldoende bruikbaar',candidateAssessmentMissing:'Bronbeoordeling ontbreekt',candidateIdentityMismatch:'Identiteitscitaat niet gevonden',candidateClaimRejected:'Voorstel uit niet-bevestigde kandidaatbron',invalidSupport:'Aanvullend broncitaat ongeldig'})){
           if(Number.isInteger(rejects[key])&&rejects[key]>0)parts.push(label+': '+rejects[key]);
         }
         return parts.length?' · '+parts.join(' · '):'';
@@ -501,7 +501,15 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           const input=make('input');input.type='checkbox';input.checked=checked||(job.state==='review'&&selectedClaims.get(job.id)?.has(claim.id)===true);input.disabled=checked||job.state!=='review';
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
           row.append(label);
-          const evidence=make('p','hint',claim.sourceKind==='search_fragment'?'Voorlopig zoekfragment (originele pagina niet geverifieerd): ':claim.sourceKind==='candidate_page'?'Voorlopige webpagina (werkidentiteit door AI beoordeeld): ':claim.scope==='edition'?'Editiebron: ':'Inhoudelijke bron: ');
+          if(claim.reviewMode==='ai_synthesis'){
+            row.append(make('p','hint','AI-boekinformatie: bronverwijzingen zijn aanwijzingen, geen onafhankelijke inhoudscontrole.'));
+            if(claim.evidenceStatus==='unlinked')row.append(make('p','hint','Geen gekoppelde bron; controleer de informatie zelfstandig.'));
+            else if(claim.evidenceStatus==='partial')row.append(make('p','hint','Niet alle bronverwijzingen konden worden gekoppeld.'));
+            if(claim.uncertain)row.append(make('p','hint','Onzeker voorstel: controle nodig.'));
+            if(claim.fieldUnmapped)row.append(make('p','hint','Niet-herkend veld: opgenomen als overige informatie.'));
+            if(claim.shortened)row.append(make('p','hint','Inhoud ingekort vanwege de opslaglimiet.'));
+          }
+          const evidence=make('p','hint',claim.reviewMode==='ai_synthesis'?'Door AI aangewezen bron: ':claim.sourceKind==='search_fragment'?'Voorlopig zoekfragment (originele pagina niet geverifieerd): ':claim.sourceKind==='candidate_page'?'Voorlopige webpagina (werkidentiteit door AI beoordeeld): ':claim.scope==='edition'?'Editiebron: ':'Inhoudelijke bron: ');
           const link=sourceLink(claim);if(link)evidence.append(link);
           else if(claim.sourceProvider){const names={boekenbase:'BoekenBase',bureau_isbn:'Bureau ISBN',easycb:'EasyCB',google_books:'Google Books',open_library:'Open Library',isbnbarcode:'ISBNBarcode'};evidence.append(document.createTextNode(names[claim.sourceProvider]||'ISBN-bron'));}
           else evidence.append(document.createTextNode('Bron niet beschikbaar'));
@@ -513,7 +521,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             row.append(supporting);
           }
           if(checked)row.append(make('p','hint','Opgeslagen in de kennisdatabase'));
-          else if(job.state==='review')checks.push({input,id:claim.id,fragment:['search_fragment','candidate_page'].includes(claim.sourceKind)||(claim.support||[]).some(x=>['search_fragment','candidate_page'].includes(x.sourceKind))});
+          else if(job.state==='review')checks.push({input,id:claim.id,fragment:claim.reviewMode==='ai_synthesis'||['search_fragment','candidate_page'].includes(claim.sourceKind)||(claim.support||[]).some(x=>['search_fragment','candidate_page'].includes(x.sourceKind))});
           item.append(row);
         }
         if(job.state==='review'&&checks.length){
@@ -529,7 +537,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
             const claimIds=checks.filter(c=>c.input.checked).map(c=>c.id);
             if(busy||!claimIds.length)return;
             const hasFragments=checks.some(c=>c.input.checked&&c.fragment);
-            if(hasFragments&&!window.confirm('Je selectie bevat voorlopige zoekfragmenten of door AI beoordeelde webpagina’s. Heb je de werkidentiteit en informatie onafhankelijk gecontroleerd?'))return;
+            if(hasFragments&&!window.confirm('Je selectie bevat AI-boekinformatie of voorlopige bronnen. Heb je de werkidentiteit en alle geselecteerde informatie onafhankelijk gecontroleerd?'))return;
             busy=true;approve.disabled=true;updateStart();
             try{
               await request(base+'/approve',{confirm:true,jobId:job.id,revision:job.reviewRevision,claimIds,...(hasFragments?{confirmFragments:true}:{})});
@@ -556,6 +564,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         const names=[...(data.providers||[]),...(data.searchProviders||[])].map(p=>p.provider+(p.blocked?' (geblokkeerd)':''));
         providers.replaceChildren(make('p','hint',names.length?'Ingestelde diensten: '+names.join(', '):'Nog geen diensten ingesteld.'));
         providers.append(make('p','hint',data.buildCommit?'Live commit: '+data.buildCommit:'Live commit niet beschikbaar.'));
+        if(Number.isInteger(data.researchProtocol))providers.append(make('p','hint','Inhoudelijk onderzoeksprotocol '+data.researchProtocol));
         if(data.auto)providers.append(make('p','hint','Automatische toepassing: '+Object.entries(data.auto).map(([k,v])=>({knowledge:'kennis',edition:'editie',cover:'omslag',coverUpgrade:'omslagverbetering'}[k]||k)+': '+(v?'aan':'uit')).join(' · ')));
         for(const p of [...(data.providers||[]),...(data.searchProviders||[])]){
           if(!p.limits)continue;

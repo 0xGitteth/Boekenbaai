@@ -66,7 +66,7 @@ async function main(){
     assert.equal((await candidateService.approveClaims({...approval,confirmFragments:true},actor)).ok,true);
   }
   assert.equal((await service.approveClaims({jobId:job.id,revision:'bad',claimIds:[job.result.claims[0].id],confirm:true},actor)).status,'stale_review');
-  assert.equal((await service.approveClaims({jobId:job.id,revision:job.reviewRevision,claimIds:[job.result.claims[0].id],confirm:true},actor)).ok,true);
+  assert.equal((await service.approveClaims({jobId:job.id,revision:job.reviewRevision,claimIds:[job.result.claims[0].id],confirm:true,confirmFragments:true},actor)).ok,true);
   assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
   db=JSON.parse(JSON.stringify(db));assert.equal(approvedKnowledge(db,db.books[0])[0].status,'approved');
   const {approvedAdvisorTraits,researchTopicProjection,researchTopicMatches}=require('../book-research-knowledge');
@@ -102,9 +102,8 @@ async function main(){
       const input=JSON.parse(payload.messages[1].content),source=input.sources.find(x=>x.text.includes('Lina gaat'));
       assert.ok(source);
       return new Response(JSON.stringify({usage:{total_tokens:1100,completion_tokens:400},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
-        assessments:input.sources.map(x=>({sourceId:x.id,match:'same_work',quality:'substantive',identityQuote:'Testboek — Testauteur'})),
-        claims:[{type:'summary',relevance:'central',label:'Lina leert met haar vriendin paardrijden en samen oefenen ze voor een wedstrijd.',sourceId:source.id,quote:'Lina gaat met haar vriendin naar de manege en leert daar paardrijden. Ze oefenen samen voor de wedstrijd.'},
-          {type:'subject',relevance:'present',label:'Paarden',sourceId:source.id}]
+        bookCard:{summary:{text:'Lina leert met haar vriendin paardrijden en samen oefenen ze voor een wedstrijd.',sources:[source.id]},
+          subject:[{text:'Paarden',sources:[source.id]},{text:'Onzeker onderwerp',sources:['s99']}]}
       })}}]}));
     },readPages:async()=>[]});
   const combinedBody={...body,debug:true,limits:{...body.limits,maxQueries:1,maxSearchRequests:1,maxPages:1}};
@@ -112,11 +111,12 @@ async function main(){
   assert.equal((await combinedService.runOnce()).state,'review');
   assert.equal(combinedCalls.length,2);
   let combinedJob=combinedService.status().jobs[0];
-  assert.equal(combinedJob.result.claims.length,1);
+  assert.equal(combinedJob.result.claims.length,3);
   assert.equal(combinedJob.result.claims[0].type,'summary');
   assert.equal(combinedJob.result.claims[0].sourceUrl,'https://example.org/combined');
-  assert.equal(combinedJob.result.analysisMetrics[0].validationCounts.invalidClaimQuote,1);
-  assert.equal(combinedJob.result.analysisMetrics[0].validationCounts.candidateMatched,1);
+  assert.equal(combinedJob.result.analysisMetrics[0].validationCounts.draftWithoutSources,1);
+  assert.equal(combinedJob.result.analysisMetrics[0].validationCounts.synthesisProposed,3);
+  assert.equal(combinedJob.result.claims[2].evidenceStatus,'unlinked');
   assert.ok(combinedJob.result.analysisMetrics[0].reservedTokens<=8000);
   assert.equal(approvedKnowledge(combinedDb,combinedDb.books[0]).length,0);
   assert.ok(!JSON.stringify(combinedDb.aiBookResearch).includes('BRONTEKST_MARKER'));
@@ -132,8 +132,9 @@ async function main(){
   assert.ok(requestEvent.body.messages[1].content.includes('BRONTEKST_MARKER'));
   assert.ok(responseEvent.content.includes('Lina leert'));
   assert.equal(validationEvent.trace.claims[0].reasons[0],'accepted');
-  assert.equal(validationEvent.trace.claims[1].reasons[0],'invalidClaimQuote');
-  assert.equal(validationEvent.trace.assessments[0].reason,'candidateMatched');
+  assert.equal(validationEvent.trace.claims[1].reasons[0],'accepted');
+  assert.equal(validationEvent.trace.claims[2].reasons[0],'draftNeedsReview');
+  assert.equal(validationEvent.trace.assessments[0].reason,'availableToModel');
   const {validateAnalysisOutput}=require('../book-research-knowledge');
   const replayCounts={},replayTrace={claims:[],assessments:[]};
   const replay=validateAnalysisOutput({...requestEvent.context,value:JSON.parse(responseEvent.content),diagnostics:replayCounts,trace:replayTrace});

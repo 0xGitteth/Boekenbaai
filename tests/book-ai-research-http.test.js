@@ -107,7 +107,8 @@ async function run(){
     const approval={confirm:true,jobId:result.id,revision:result.reviewRevision,claimIds:[result.result.claims[0].id]};
     assert.equal((await call(base+'/approve','POST',approval,teacherToken)).status,403);
     assert.equal((await call(base+'/approve','POST',approval,token,'https://unrelated.example')).status,403);
-    assert.equal((await call(base+'/approve','POST',approval,token)).status,200);
+    assert.equal((await call(base+'/approve','POST',approval,token)).status,409);
+    assert.equal((await call(base+'/approve','POST',{...approval,confirmFragments:true},token)).status,200);
     assert.equal(calls().length,3,'Approval performs no network request');
     const stored=JSON.parse(fs.readFileSync(databasePath,'utf8'));
     assert.equal(Object.values(stored.aiBookResearch.knowledge)[0].claims[0].conceptId,'horses');
