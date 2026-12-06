@@ -37,6 +37,18 @@ async function main(){
   assert.equal(debugButton.disabled,false);
   await debugButton.fire('click');
   assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.debug,true);
+  const aiLimit=all(root).find(n=>n.tag==='label'&&n.children.some(c=>c.textContent==='Maximaal aantal AI-verzoeken (inclusief planning)')).children.find(n=>n.tag==='input');
+  const beforeDual=calls.filter(c=>c.url.endsWith('/start')).length;
+  aiLimit.value='2';await debugButton.fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,beforeDual,'two calls without a reviewer must be blocked');
+  info.reviewer={provider:'gemini',model:'editor-model'};await ui.refresh();
+  await debugButton.fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,beforeDual+1);
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.limits.maxAiRequests,2);
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.debug,true);
+  aiLimit.value='3';await debugButton.fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,beforeDual+1,'three debug calls remain blocked');
+  aiLimit.value='1';delete info.reviewer;
   info.debug={jobId:'job',available:true};await ui.refresh();
   await all(root).find(n=>n.textContent==='Debuggegevens bekijken').fire('click');
   const debugOutput=all(root).find(n=>n['aria-label']==='Tijdelijke AI-debuggegevens (JSON)');

@@ -122,6 +122,79 @@ async function main(){
   assert.equal(approvedKnowledge(combinedDb,combinedDb.books[0]).length,0);
   assert.ok(!JSON.stringify(combinedDb.aiBookResearch).includes('BRONTEKST_MARKER'));
   assert.ok(!JSON.stringify(combinedService.status(actor)).includes('BRONTEKST_MARKER'));
+  // Protocol 16: two independent model calls, the identical original corpus,
+  // explicit correction and addition, and a safe fallback on a malformed review.
+  const secondAI={...ai,id:'gemini',quotaAccount:'editor',apiKey:'mock-editor',models:['editor-model']};
+  const dualSettings={...combinedSettings,ai:[...combinedSettings.ai,secondAI],reviewer:{provider:'gemini',model:'editor-model'}};
+  // Debug with two calls is only admitted for a configured independent reviewer.
+  const guardedDebug={...combinedBody,limits:{...combinedBody.limits,maxAiRequests:2}};
+  for(const [guardSettings,guardLimits] of [[combinedSettings,{}],[dualSettings,{maxAiRequests:3}],[dualSettings,{maxCoverCandidates:1}],[dualSettings,{maxIsbnLookups:1}],[{...dualSettings,autoKnowledge:true},{}]]){
+    const guardDb=database();
+    const guardService=createResearchService({settings:guardSettings,loadDb:()=>guardDb,commit:async fn=>fn(guardDb),now:()=>now,autoSchedule:false});
+    assert.equal((await guardService.start({...guardedDebug,limits:{...guardedDebug.limits,...guardLimits}},actor)).status,'debug_requires_single_manual_trial');
+    guardService.stop();
+  }
+  for(const mode of ['correct','invalid','limited']){
+    let dualDb=database();const dualCalls=[];let writerInput;
+    const dualService=createResearchService({settings:dualSettings,loadDb:()=>dualDb,commit:async fn=>fn(dualDb),now:()=>now,autoSchedule:false,
+      fetchImpl:async(url,options)=>{
+        const payload=JSON.parse(options.body);dualCalls.push(url);
+        assert.ok(!options.body.includes('PRIVATE-COPY')&&!options.body.includes('private-learner'));
+        if(url.includes('tavily'))return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/dual',content:story}]}));
+        const input=JSON.parse(payload.messages[1].content);
+        const respond=content=>new Response(JSON.stringify({usage:{total_tokens:1100},choices:[{finish_reason:'stop',message:{content:JSON.stringify(content)}}]}));
+        if(url.includes('groq')){
+          writerInput=input;
+          const source=input.sources[0].id;
+          assert.equal(payload.model,'openai/gpt-oss-120b');
+          assert.equal(dualDb.aiBookResearch.jobs[0].used.ai,1);
+          return respond({bookCard:{summary:{text:'Lina en haar vriendin zijn rivalen tijdens de paardrijwedstrijd.',sources:[source]},
+            subject:{text:'Paarden',sources:[source]},reading_level:{text:'Leerjaar vier',sources:[source]}}});
+        }
+        assert.ok(url.includes('generativelanguage.googleapis.com'));
+        assert.equal(payload.model,'editor-model');
+        assert.equal(dualDb.aiBookResearch.jobs[0].used.ai,2);
+        assert.deepEqual(input.sources,writerInput.sources);
+        assert.equal(input.draft.length,3);
+        assert.ok(input.draft[0].text.includes('rivalen'));
+        const source=input.sources[0].id;
+        const decisions=[{id:0,action:'replace',replacement:{type:'summary',text:'Lina en haar vriendin oefenen samen voor de paardrijwedstrijd.',sources:[source]}},
+          {id:1,action:'keep'},{id:2,action:'uncertain'}];
+        if(mode==='invalid')decisions.pop();
+        return respond({decisions,additions:[{type:'activity',text:'Paardrijden',sources:[source]}]});
+      },readPages:async()=>[]});
+    const dualBody={...combinedBody,limits:{...combinedBody.limits,maxAiRequests:mode==='limited'?1:2}};
+    assert.equal((await dualService.start(dualBody,actor)).ok,true);
+    assert.equal((await dualService.runOnce()).state,'review');
+    const dualJob=dualService.status(actor).jobs[0],result=dualJob.result;
+    assert.equal(dualCalls.filter(x=>x.includes('tavily')).length,1);
+    assert.equal(dualJob.used.ai,mode==='limited'?1:2);
+    assert.equal(dualCalls.filter(x=>x.includes('generativelanguage')).length,mode==='limited'?0:1);
+    assert.equal(approvedKnowledge(dualDb,dualDb.books[0]).length,0);
+    assert.ok(!JSON.stringify(dualDb.aiBookResearch).includes('BRONTEKST_MARKER'));
+    const dualTrace=dualService.readDebug({jobId:dualJob.id},actor).trace;
+    assert.ok(dualTrace.events.some(e=>e.stage==='request'&&e.provider==='groq'));
+    if(mode==='limited'){assert.equal(result.editorialReview,undefined);assert.ok(!dualTrace.events.some(e=>e.phase==='editorial_review'));dualService.stop();continue;}
+    assert.ok(dualTrace.events.some(e=>e.phase==='editorial_review'&&e.stage==='request'&&e.provider==='gemini'));
+    assert.ok(dualTrace.events.some(e=>e.phase==='editorial_review'&&e.stage==='response'));
+    assert.ok(!JSON.stringify(dualTrace).includes('mock-editor'));
+    assert.equal(dualService.readDebug({jobId:dualJob.id},'teacher').status,'forbidden');
+    dualService.stop();
+    assert.equal(result.editorialReview.original.length,3);
+    assert.ok(result.editorialReview.original[0].label.includes('rivalen'));
+    assert.equal(result.analysisMetrics[1].purpose,'review');
+    assert.equal(result.editorialReview.status,mode==='correct'?'reviewed':'no_provider');
+    if(mode==='correct'){
+      assert.ok(result.claims[0].label.includes('oefenen samen'));
+      assert.equal(result.claims[2].uncertain,true);
+      assert.equal(result.claims.length,4);
+      assert.equal(result.editorialReview.added,1);
+    }else{
+      assert.equal(result.status,'partial');
+      assert.ok(result.claims[0].label.includes('rivalen'));
+      assert.equal(result.claims.length,3);
+    }
+  }
   const traceId=combinedJob.id;
   assert.equal(combinedService.status(actor).debug.available,true);
   assert.equal(combinedService.status('teacher').debug,null);
