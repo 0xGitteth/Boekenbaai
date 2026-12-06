@@ -93,3 +93,7 @@ De reeks productietests laat zien dat het primaire probleem de voorselectie van 
 
 ### Vervolg productiehertest PR #466 (5 december 2026)
 Bronverzameling verbeterd bij de drie titels, maar 0 inhoudelijke voorstellen: eenmaal output_limit, tweemaal HTTP 400/json_validate_failed. Protocol 11: compact antwoordcontract en minimaal 2.800 uitvoertokens binnen het bestaande reserveringsplafond; behoud brede bronselectie, bronverwijzingen en menselijke beoordeling. De twee JSON-fouten zijn nog niet definitief verklaard. Na technische controle volgt een gerichte productieproef. Import en boekkaartontwikkeling kunnen daarna met handmatige beoordeling verder; automatische publicatie nog niet aangetoond.
+
+
+### Vervolg productiehertest PR #467 (6 december 2026)
+Uitvoerruimte voldoende bij twee titels; 23 rijen afgewezen op veldcontrole, geen bevestigde kandidaatbron. Matilda: ongeldige JSON bij provider. Protocol 12: benoemde JSON-velden met concreet voorbeeld, compatibele verwerking van eerdere rijvorm, specifieke veld- en bronbeoordelingsdiagnostiek, volledige gemockte serviceproef tot opgeslagen samenvatting en handmatige goedkeuring. Geen versoepeling van feitelijke broncontrole of budgetten. Volgende productieproef eerst één titel, daarna alleen uitbreiden bij succes. Werk aan import, uitgebreide boekkaarten en Help me kiezen met gecontroleerde informatie blijft mogelijk; automatische collectieverrijking niet vrijgeven zonder succesvolle productieproef.

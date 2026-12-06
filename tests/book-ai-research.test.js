@@ -529,6 +529,39 @@ async function main(){
     return {ok:false,status:'invalid_schema'};
   }}});
   assert.equal(malformed.ok,false);
+  // Named objects and legacy positional rows share the same validation.
+  // Formatting equivalents do not bypass evidence checks or approval.
+  const mixedResponse=await analyzeBook({book,pages:sixPages,maxInputBytes:3800,coordinator:{ask:async task=>{
+    const sources=JSON.parse(task.input).sources;
+    const ids=sources.map(src=>src.id),counts={};
+    assert.match(task.system,/"assessments":\[\{"sourceId":"s1"/);
+    const value=task.validate({assessments:[
+      {sourceId:1,match:' SAME_WORK ',quality:'SUBSTANTIVE',identityQuote:'Testboek — Testauteur'},
+      {sourceId:ids[1],match:'same_work',quality:'limited',identityQuote:'Testboek — Testauteur'},
+      {sourceId:ids[1],match:'other_work',quality:'unusable',identityQuote:''},
+      {sourceId:ids[2],match:'invalid',quality:'limited'},
+      {sourceId:ids[3],match:'same_work',quality:'invalid',identityQuote:'Testboek'},
+      {sourceId:ids[5],match:'other_work',quality:'unusable',identityQuote:''},
+      {sourceId:'s99',match:'same_work',quality:'limited'},null],
+      claims:[
+        {type:' Summary ',relevance:'CENTRAL',label:'Lilly bezoekt samen met haar vriendin de manege om paard te rijden.',sourceId:'S1',quote:'Lilly bezoekt de manege met haar vriendin.',sourceUrl:'https://example.org/false',status:'approved'},
+        {type:'invalid',relevance:'central',label:'Fout',sourceId:ids[0],quote:'manege'},
+        {type:'subject',relevance:'unknown',label:'Paarden',sourceId:ids[0],quote:'manege'},
+        {type:'subject',relevance:'present',label:'',sourceId:ids[0],quote:'manege'},
+        {type:'subject',relevance:'present',label:'Paarden',sourceId:ids[0]},
+        {type:'subject',relevance:'present',label:'Paarden',quote:'manege'},
+        {type:'subject',relevance:'present',label:'Voetbal',sourceId:ids[5],quote:'voetbal'},
+        {type:'subject',relevance:'present',label:'Paarden',sourceId:ids[1],quote:'wedstrijd'},
+        ['wrong'],['subject','present','Paarden','wrong']
+      ]},counts);
+    assert.equal(value.length,1);assert.equal(value[0].type,'summary');
+    assert.equal(value[0].sourceUrl,sixPages[0].sourceUrl);assert.equal(value[0].status,'proposed');
+    for(const key of ['invalidClaimType','invalidClaimRelevance','invalidClaimLabel','invalidClaimQuote','invalidClaimSourceId','invalidCitationShape','invalidAssessmentRow','candidateAssessmentDuplicate','candidateAssessmentInvalidMatch','candidateAssessmentInvalidQuality','candidateAssessmentUnknownSource','candidateAssessmentMissing','candidateOtherWork'])assert.equal(counts[key],1,key);
+    assert.equal(counts.invalidFields,7);assert.equal(counts.invalidClaimRow,2);
+    assert.equal(counts.candidateClaimRejected,2);
+    return {ok:true,value};
+  }}});
+  assert.equal(mixedResponse.ok,true);
   const provisional=prepareEvidence(book,[generic]);
   const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
   assert.equal(proposals(book,provisional,unassessed),null);

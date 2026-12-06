@@ -88,6 +88,46 @@ async function main(){
   const works=groupBooks(db),profile=profilesForWorks(works).get(works[0].key);
   assert.equal(profile.get('horses'),3);
   assert.deepEqual(db.books[0].manualThemes,['Vriendschap']);
+  // Exercise the real service, provider request, local normalization,
+  // durable result and independent approval, not just a mocked proposals call.
+  let combinedDb=database();const combinedCalls=[];
+  const combinedSettings={...settings,analysisInputBytes:3800,ai:[{...ai,models:['openai/gpt-oss-120b'],limits:{...limits,tokensPerMinute:8000}}]};
+  const story='Testboek — Testauteur. Lina gaat met haar vriendin naar de manege en leert daar paardrijden. Ze oefenen samen voor de wedstrijd. Niet opslaan: BRONTEKST_MARKER.';
+  const combinedService=createResearchService({settings:combinedSettings,loadDb:()=>combinedDb,commit:async fn=>fn(combinedDb),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url,options)=>{
+      const payload=JSON.parse(options.body);combinedCalls.push(url);
+      if(url.includes('tavily'))return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/combined',content:story}]}));
+      assert.deepEqual(payload.response_format,{type:'json_object'});
+      assert.ok(payload.max_completion_tokens>=2800);
+      const input=JSON.parse(payload.messages[1].content),source=input.sources.find(x=>x.text.includes('Lina gaat'));
+      assert.ok(source);
+      return new Response(JSON.stringify({usage:{total_tokens:1100,completion_tokens:400},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
+        assessments:input.sources.map(x=>({sourceId:x.id,match:'same_work',quality:'substantive',identityQuote:'Testboek — Testauteur'})),
+        claims:[{type:'summary',relevance:'central',label:'Lina leert met haar vriendin paardrijden en samen oefenen ze voor een wedstrijd.',sourceId:source.id,quote:'Lina gaat met haar vriendin naar de manege en leert daar paardrijden. Ze oefenen samen voor de wedstrijd.'},
+          {type:'subject',relevance:'present',label:'Paarden',sourceId:source.id}]
+      })}}]}));
+    },readPages:async()=>[]});
+  const combinedBody={...body,limits:{...body.limits,maxQueries:1,maxSearchRequests:1,maxPages:1}};
+  assert.equal((await combinedService.start(combinedBody,actor)).ok,true);
+  assert.equal((await combinedService.runOnce()).state,'review');
+  assert.equal(combinedCalls.length,2);
+  let combinedJob=combinedService.status().jobs[0];
+  assert.equal(combinedJob.result.claims.length,1);
+  assert.equal(combinedJob.result.claims[0].type,'summary');
+  assert.equal(combinedJob.result.claims[0].sourceUrl,'https://example.org/combined');
+  assert.equal(combinedJob.result.analysisMetrics[0].validationCounts.invalidClaimQuote,1);
+  assert.equal(combinedJob.result.analysisMetrics[0].validationCounts.candidateMatched,1);
+  assert.ok(combinedJob.result.analysisMetrics[0].reservedTokens<=8000);
+  assert.equal(approvedKnowledge(combinedDb,combinedDb.books[0]).length,0);
+  assert.ok(!JSON.stringify(combinedDb.aiBookResearch).includes('BRONTEKST_MARKER'));
+  combinedDb=JSON.parse(JSON.stringify(combinedDb));
+  combinedJob=combinedService.status().jobs[0];
+  assert.equal(combinedJob.result.claims[0].label,'Lina leert met haar vriendin paardrijden en samen oefenen ze voor een wedstrijd.');
+  const combinedApproval={jobId:combinedJob.id,revision:combinedJob.reviewRevision,claimIds:[combinedJob.result.claims[0].id],confirm:true};
+  assert.equal((await combinedService.approveClaims(combinedApproval,actor)).status,'fragment_confirmation_required');
+  assert.equal((await combinedService.approveClaims({...combinedApproval,confirmFragments:true},actor)).ok,true);
+  assert.equal(approvedKnowledge(combinedDb,combinedDb.books[0])[0].type,'summary');
+  assert.equal(combinedCalls.length,2);
   const noApproval=structuredClone(db);delete noApproval.aiBookResearch.knowledge;
   const before=groupBooks(noApproval);assert.equal(profilesForWorks(before).get(before[0].key).has('horses'),false);
   assert.equal(profilesForWorks(works).get(works[0].key).get('horses'),3,'cache updates after approval');
