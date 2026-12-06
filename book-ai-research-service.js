@@ -39,7 +39,10 @@ function readResearchConfig(env=process.env){
     return result;
   };
   const ai=pick(raw?.ai,validConfig),search=pick(raw?.search,validSearchConfig);
-  return {enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,analysisInputBytes,
+  const reviewer=raw?.reviewer??null;
+  if(reviewer&&(!ai.some(c=>c.id===reviewer.provider&&c.models.includes(reviewer.model))||!ai.some(c=>c.id!==reviewer.provider||c.models.some(m=>m!==reviewer.model))))
+    return {enabled:false,ai:[],search:[],error:'invalid_reviewer'};
+  return {reviewer:reviewer?{provider:reviewer.provider,model:reviewer.model}:null,enabled:env.BOEKENBAAI_AI_RESEARCH_ENABLED==='true'&&ai.length>0&&search.length>0,ai,search,analysisInputBytes,
     autoKnowledge:env.BOEKENBAAI_AI_AUTO_KNOWLEDGE==='true',autoEdition:env.BOEKENBAAI_AI_AUTO_EDITION==='true',autoCover:env.BOEKENBAAI_AI_AUTO_COVER==='true',autoCoverUpgrade:env.BOEKENBAAI_AI_AUTO_COVER_UPGRADE==='true',error:null};
 }
 function benchmarkModels(settings){
@@ -283,13 +286,13 @@ function claimJob(db,now){
   job.state='running';job.lease=randomUUID();job.leaseUntil=now+LEASE_MS;
   return {job:structuredClone(job),book:structuredClone(book)};
 }
-function reserveForJob(db,claim,kind,purpose,now,run){
+function reserveForJob(db,claim,kind,purpose,now,run,reviewEnabled=false){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!getLiveBook(db,job))
     return {ok:false,status:'stale_job'};
   const max=kind==='ai'?job.limits.maxAiRequests:job.limits.maxSearchRequests;
   // Do not let planning consume the final analysis allowance.
-  const ceiling=kind==='ai'&&purpose==='plan'?max-1:max;
+  const ceiling=kind==='ai'&&purpose==='plan'?max-(reviewEnabled?2:1):kind==='ai'&&purpose==='analysis'&&reviewEnabled?max-1:max;
   if(job.used[kind]>=ceiling)return {ok:false,status:'job_limit'};
   const permit=run();
   if(permit?.ok){job.used[kind]++;job.leaseUntil=now+LEASE_MS;}
@@ -432,6 +435,8 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   const newAnalysis=Array.isArray(result.analysisMetrics)?result.analysisMetrics:[];
   if(previousAnalysis.length||newAnalysis.length)
     job.result.analysisMetrics=[...previousAnalysis,...newAnalysis].slice(0,job.limits.maxAiRequests);
+  if(result.editorialReview)job.result.editorialReview=result.editorialReview;
+  if(result.analysisModel)job.result.analysisModel=result.analysisModel;
   const beforeRevision=job.revision;
   // The opt-in is server-side only. Preserve the reviewed revision after our
   // own safe metadata writes so unrelated content proposals remain usable.
@@ -530,7 +535,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,researchProtocol:15,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+    return {enabled,researchProtocol:16,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
       analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',limits:publicLimits(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
@@ -606,11 +611,15 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       claim=await commit(db=>paused()?null:claimJob(db,now()));
       claimRetryMs=1000;
       if(!claim){if(paused())retryDelay=4000;return {ok:false,status:'no_job'};}
-      const gate=kind=>(db,run,purpose)=>stopped||paused()?{ok:false,status:'paused'}
-        :reserveForJob(db,claim.job,kind,purpose,now(),run);
       const benchmark=claim.job.benchmark;
+      const reviewConfig=!benchmark&&claim.job.limits.maxAiRequests>=2?settings.reviewer:null;
+      const reviewProviders=reviewConfig?settings.ai.filter(c=>c.id===reviewConfig.provider&&c.models.includes(reviewConfig.model)).map(c=>({...c,models:[reviewConfig.model],visionModels:undefined,pairVisionModels:undefined})):[];
+      const reviewEnabled=reviewProviders.length===1;
+      const writers=reviewEnabled?settings.ai.map(c=>c.id===reviewConfig.provider?{...c,models:c.models.filter(m=>m!==reviewConfig.model),visionModels:c.visionModels?.filter(m=>m!==reviewConfig.model),pairVisionModels:c.pairVisionModels?.filter(m=>m!==reviewConfig.model)}:c).filter(c=>c.models.length):settings.ai;
+      const gate=kind=>(db,run,purpose)=>stopped||paused()?{ok:false,status:'paused'}
+        :reserveForJob(db,claim.job,kind,purpose,now(),run,reviewEnabled);
       const debugEnabled=debug.status(claim.job.actorId)?.jobId===claim.job.id;
-      const coordinator=createCoordinator({providers:benchmark?pinnedBenchmarkProviders(settings,benchmark):settings.ai,commit,fetchImpl,now,reserveGate:gate('ai'),
+      const coordinator=createCoordinator({providers:benchmark?pinnedBenchmarkProviders(settings,benchmark):writers,commit,fetchImpl,now,reserveGate:gate('ai'),
         onDebug:debugEnabled?event=>debug.capture(claim.job.id,claim.job.actorId,event):null});
       if(benchmark){
         const evidence=benchmarkEvidence(loadDb(),claim.book);
@@ -622,6 +631,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
           attempts:analysis.attempts||[],benchmarkMetrics:analysis.metrics||[]};
         return await commit(db=>finishJob(db,claim.job,result,now()));
       }
+      const reviewer=reviewEnabled?createCoordinator({providers:reviewProviders,commit,fetchImpl,now,reserveGate:gate('ai'),onDebug:debugEnabled?event=>debug.capture(claim.job.id,claim.job.actorId,{...event,phase:'editorial_review'}):null}):null;
       const searcher=createSearchCoordinator({providers:settings.search,commit,fetchImpl,now,reserveGate:gate('search')});
       // Look up only missing checks, through the same gate as the existing
       // enrichment worker. Count each ISBN lookup before making it; retries
@@ -648,7 +658,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       }
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
         cachedSources:cachedResearchSources(loadDb(),claim.book),
-        maxInputBytes:settings.analysisInputBytes,
+        maxInputBytes:settings.analysisInputBytes,reviewer,
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
         resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
         isPaused:()=>stopped||paused(),
