@@ -141,7 +141,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
     }
     const attempts=[],metrics=[];
     // Capture only an opted-in text analysis, not planning or vision.
-    const capture=typeof onDebug==='function'&&purpose==='analysis'&&!imageData
+    const capture=typeof onDebug==='function'&&['analysis','review'].includes(purpose)&&!imageData
       ?event=>{try{onDebug(event);}catch{}}:null;
     for(const c of providers){
       if(!validConfig(c))continue;
@@ -158,7 +158,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(imageData?.length===2&&!c.pairVisionModels?.includes(model))continue;
         // Account-specific upper bound for image token accounting must be
         // verified before enabling vision. The shared provider ledger is used.
-        const structured=c.id==='groq'&&purpose==='analysis'&&['openai/gpt-oss-20b','openai/gpt-oss-120b'].includes(model);
+        const structured=c.id==='groq'&&['analysis','review'].includes(purpose)&&['openai/gpt-oss-20b','openai/gpt-oss-120b'].includes(model);
         const format=structured&&schema?{type:'json_schema',json_schema:{name:'book_claims',strict:true,schema}}:null;
         const instruction=format&&structuredSystem?structuredSystem:system;
         const requestTokens=tokens-Buffer.byteLength(system)+Buffer.byteLength(instruction)+(format?Buffer.byteLength(JSON.stringify(format),'utf8'):0)+(imageData?imageData.length*c.visionInputTokenCeiling:0);
