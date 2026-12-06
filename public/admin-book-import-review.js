@@ -393,7 +393,16 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
         for(const metric of job.result?.analysisMetrics||[]){
-          item.append(make('p','hint','Analyse: '+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
+          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerd'+modelDiagnostics(metric)+'.'));
+        }
+        const editorial=job.result?.editorialReview;
+        if(editorial){
+          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Oorspronkelijk concept behouden.'));
+          const detail=make('details');detail.append(make('summary','','Oorspronkelijk AI-concept en beoordelingsbeslissingen'));
+          const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.action]));
+          const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd'};
+          (editorial.original||[]).forEach((c,i)=>detail.append(make('p','hint',(labels[decisions.get(i)]||'Niet beoordeeld')+' · '+c.type+': '+c.label)));
+          item.append(detail);
         }
         if(data?.debug?.jobId===job.id){
           const debugPanel=make('div','bb-review__brave-items');
@@ -565,6 +574,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         providers.replaceChildren(make('p','hint',names.length?'Ingestelde diensten: '+names.join(', '):'Nog geen diensten ingesteld.'));
         providers.append(make('p','hint',data.buildCommit?'Live commit: '+data.buildCommit:'Live commit niet beschikbaar.'));
         if(Number.isInteger(data.researchProtocol))providers.append(make('p','hint','Inhoudelijk onderzoeksprotocol '+data.researchProtocol));
+        if(data.reviewer)providers.append(make('p','hint','Onafhankelijke beoordelaar: '+data.reviewer.provider+' · '+data.reviewer.model+'. Kies minimaal twee AI-verzoeken voor een beoordeelde proef.'));
         if(data.auto)providers.append(make('p','hint','Automatische toepassing: '+Object.entries(data.auto).map(([k,v])=>({knowledge:'kennis',edition:'editie',cover:'omslag',coverUpgrade:'omslagverbetering'}[k]||k)+': '+(v?'aan':'uit')).join(' · ')));
         for(const p of [...(data.providers||[]),...(data.searchProviders||[])]){
           if(!p.limits)continue;
