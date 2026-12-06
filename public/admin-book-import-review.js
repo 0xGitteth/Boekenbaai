@@ -620,8 +620,8 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       const book=(data.books||[]).find(b=>b.id===bookSelect.value);
       if(!book)return;
       const chosen=selectedLimits();if(!chosen)return;
-      if(debug&&(chosen.maxAiRequests!==1||chosen.maxCoverCandidates!==0||chosen.maxIsbnLookups!==0||Object.values(data.auto||{}).some(Boolean))){
-        feedback.textContent='Voor debug: één AI-verzoek, geen aanvullende ISBN- of omslagopvragen en automatische toepassing uit.';return;
+      if(debug&&((chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&data.reviewer))||chosen.maxCoverCandidates!==0||chosen.maxIsbnLookups!==0||Object.values(data.auto||{}).some(Boolean))){
+        feedback.textContent='Voor debug: één AI-verzoek, of twee met een ingestelde onafhankelijke beoordelaar. Geen aanvullende ISBN- of omslagopvragen en automatische toepassing uit.';return;
       }
       if(debug&&!window.confirm('Tijdelijk de exacte openbare broninvoer en AI-uitvoer voor deze proef vastleggen? Alleen zichtbaar voor jou, maximaal 30 minuten in servergeheugen. Bewaar of deel geen persoonlijke of geheime gegevens.'))return;
       if(!window.confirm('Start onderzoek naar '+book.title+' met maximaal '+chosen.maxSearchRequests+
