@@ -648,6 +648,12 @@ async function main(){
         cardCalls.push(payload);
         assert.deepEqual(payload.response_format,{type:'json_object'});
         assert.match(payload.messages[0].content,/geen letterlijke citaten nodig/);
+        assert.equal(payload.reasoning_effort,'medium');
+        assert.match(payload.messages[0].content,/samenvatting en personages overeenstemmen/);
+        assert.match(payload.messages[0].content,/klas van een verslagmaker is geen leesniveau/);
+        assert.match(payload.messages[0].content,/een motief vraagt herhaling/);
+        assert.match(payload.messages[0].content,/Geen editiegegevens, ook niet als kernfeit/);
+        assert.match(payload.messages[0].content,/Laat onbekende velden leeg/);
         assert.ok(payload.max_completion_tokens>=2800);
         const ids=input.sources.map(src=>src.id);
         return new Response(JSON.stringify({usage:{total_tokens:2000},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
@@ -682,6 +688,7 @@ async function main(){
   assert.equal(cardResult.metrics[0].validationCounts.draftWithoutSources,1);
   assert.equal(cardResult.metrics[0].validationCounts.draftPartialSources,1);
   assert.ok(cardResult.metrics[0].reservedTokens<=8000);
+  assert.equal(cardResult.metrics[0].reasoningEffort,'medium');
   const provisional=prepareEvidence(book,[generic]);
   const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
   assert.equal(proposals(book,provisional,unassessed),null);
