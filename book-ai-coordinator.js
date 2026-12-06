@@ -118,9 +118,9 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
   // commit must atomically lock/read/write the database and return only
   // after persistence; use the existing database-write coordinator.
-  async function ask({system,input,schema=null,structuredSystem=null,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null,debugContext=null}={}){
+  async function ask({system,input,schema=null,structuredSystem=null,maxOutputTokens=1000,validate,purpose='analysis',image=null,images=null,debugContext=null,reasoningEffort='low'}={}){
     if(typeof system!=='string'||typeof input!=='string'||!cap(maxOutputTokens,4096)
-      ||typeof validate!=='function')return {ok:false,status:'invalid_task'};
+      ||typeof validate!=='function'||!['low','medium','high'].includes(reasoningEffort))return {ok:false,status:'invalid_task'};
     // Conservative byte-based input reservation plus protocol overhead.
     // Unknown tokenization/usage is never refunded; a larger reported use
     // disables the account. Provider-side limits remain essential.
@@ -175,6 +175,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:permit.tokens,reportedTokens,
           elapsedMs:Math.max(0,now()-startedAt),maxOutputTokens,inputBytes:Buffer.byteLength(input,'utf8'),
           responseFormat:format?'json_schema':structured?'json_object':'prompt_json',
+          ...(structured?{reasoningEffort}:{}),
           ...(httpStatus!==null?{httpStatus}:{}),...(completionTokens!==null?{completionTokens}:{}),
           ...(reasoningTokens!==null?{reasoningTokens}:{}),...(finishReason?{finishReason}:{}),
           ...(errorType?{errorType}:{}),...(errorCode?{errorCode}:{}),
@@ -183,7 +184,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           const body={model,messages:[{role:'system',content:instruction},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
           if(structured){
-            body.reasoning_effort='low';
+            body.reasoning_effort=reasoningEffort;
             body.response_format=format||{type:'json_object'};
           }
           capture?.({stage:'request',provider:c.id,model,body,context:debugContext});

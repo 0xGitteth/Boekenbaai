@@ -98,6 +98,7 @@ async function main(){
       const payload=JSON.parse(options.body);combinedCalls.push(url);
       if(url.includes('tavily'))return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/combined',content:story}]}));
       assert.deepEqual(payload.response_format,{type:'json_object'});
+      assert.equal(payload.reasoning_effort,'medium');
       assert.ok(payload.max_completion_tokens>=2800);
       const input=JSON.parse(payload.messages[1].content),source=input.sources.find(x=>x.text.includes('Lina gaat'));
       assert.ok(source);
