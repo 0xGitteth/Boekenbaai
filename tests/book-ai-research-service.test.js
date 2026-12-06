@@ -126,6 +126,14 @@ async function main(){
   // explicit correction and addition, and a safe fallback on a malformed review.
   const secondAI={...ai,id:'gemini',quotaAccount:'editor',apiKey:'mock-editor',models:['editor-model']};
   const dualSettings={...combinedSettings,ai:[...combinedSettings.ai,secondAI],reviewer:{provider:'gemini',model:'editor-model'}};
+  // Debug with two calls is only admitted for a configured independent reviewer.
+  const guardedDebug={...combinedBody,limits:{...combinedBody.limits,maxAiRequests:2}};
+  for(const [guardSettings,guardLimits] of [[combinedSettings,{}],[dualSettings,{maxAiRequests:3}],[dualSettings,{maxCoverCandidates:1}],[dualSettings,{maxIsbnLookups:1}],[{...dualSettings,autoKnowledge:true},{}]]){
+    const guardDb=database();
+    const guardService=createResearchService({settings:guardSettings,loadDb:()=>guardDb,commit:async fn=>fn(guardDb),now:()=>now,autoSchedule:false});
+    assert.equal((await guardService.start({...guardedDebug,limits:{...guardedDebug.limits,...guardLimits}},actor)).status,'debug_requires_single_manual_trial');
+    guardService.stop();
+  }
   for(const mode of ['correct','invalid','limited']){
     let dualDb=database();const dualCalls=[];let writerInput;
     const dualService=createResearchService({settings:dualSettings,loadDb:()=>dualDb,commit:async fn=>fn(dualDb),now:()=>now,autoSchedule:false,
@@ -164,7 +172,14 @@ async function main(){
     assert.equal(dualCalls.filter(x=>x.includes('generativelanguage')).length,mode==='limited'?0:1);
     assert.equal(approvedKnowledge(dualDb,dualDb.books[0]).length,0);
     assert.ok(!JSON.stringify(dualDb.aiBookResearch).includes('BRONTEKST_MARKER'));
-    if(mode==='limited'){assert.equal(result.editorialReview,undefined);continue;}
+    const dualTrace=dualService.readDebug({jobId:dualJob.id},actor).trace;
+    assert.ok(dualTrace.events.some(e=>e.stage==='request'&&e.provider==='groq'));
+    if(mode==='limited'){assert.equal(result.editorialReview,undefined);assert.ok(!dualTrace.events.some(e=>e.phase==='editorial_review'));dualService.stop();continue;}
+    assert.ok(dualTrace.events.some(e=>e.phase==='editorial_review'&&e.stage==='request'&&e.provider==='gemini'));
+    assert.ok(dualTrace.events.some(e=>e.phase==='editorial_review'&&e.stage==='response'));
+    assert.ok(!JSON.stringify(dualTrace).includes('mock-editor'));
+    assert.equal(dualService.readDebug({jobId:dualJob.id},'teacher').status,'forbidden');
+    dualService.stop();
     assert.equal(result.editorialReview.original.length,3);
     assert.ok(result.editorialReview.original[0].label.includes('rivalen'));
     assert.equal(result.analysisMetrics[1].purpose,'review');
