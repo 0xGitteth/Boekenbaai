@@ -264,9 +264,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   // no excerpt text enters the durable checkpoint or edition/cover evidence.
   await checkpoint('analysis_ready');
   if(halted())return {ok:false,status:'paused',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const evidence=prepareAnalysisEvidence(book,analysisSources(),maxInputBytes);
+  const evidence=prepareAnalysisEvidence(book,analysisSources(),maxInputBytes,true);
   if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes});
+  const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes,synthesis:true});
   const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,candidatePageCount:evidence.filter(e=>e.sourceKind==='candidate_page').length,analysisMetrics:analysis.metrics||[]};
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
   return {ok:true,status:stop==='search_unavailable'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims:analysis.value,

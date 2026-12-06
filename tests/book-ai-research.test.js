@@ -404,6 +404,7 @@ async function main(){
   assert.equal(fragmentResult.fragmentSourceCount,2);assert.equal(fragmentResult.claims.length,1);
   assert.equal(fragmentResult.claims[0].scope,'work');
   assert.equal(fragmentResult.claims[0].sourceKind,'search_fragment');
+  assert.equal(fragmentResult.claims[0].reviewMode,'ai_synthesis');
   assert.ok(!JSON.stringify(fragmentResult).includes('manege'));
   // The second search may contain useful new information for a URL
   // whose original page was already attempted unsuccessfully.
@@ -485,14 +486,13 @@ async function main(){
       return {status:200,body:url===oddUrl?oddHtml:foreignHtml,finalUrl:url};
     }}),
     onCheckpoint:async x=>{candidateChecks.push(x);assert.ok(!JSON.stringify(x).includes('manege'));return true;},coordinator:oneAnalysis});
-  assert.equal(broad.ok,true);assert.equal(broad.claims.length,1);assert.equal(broad.claims[0].type,'summary');
+  assert.equal(broad.ok,true);assert.equal(broad.claims.length,2);assert.equal(broad.claims[0].type,'summary');
   assert.equal(broad.claims[0].support.length,1);assert.equal(broad.claims[0].scope,'work');
   assert.equal(needsIndependentReview(broad.claims[0]),true);
   assert.equal(broad.candidatePageCount,2);assert.equal(broad.fragmentSourceCount,1);
   assert.ok(broad.sourceDiagnostics.some(x=>x.reason==='candidate_for_ai'));
-  assert.equal(broad.analysisMetrics[0].validationCounts.candidateOtherWork,1);
-  assert.equal(broad.analysisMetrics[0].validationCounts.invalidSupport,1);
-  assert.equal(broad.analysisMetrics[0].validationCounts.candidateClaimRejected,1);
+  assert.equal(broad.analysisMetrics[0].validationCounts.excludedSourcesOnly,1);
+  assert.equal(broad.analysisMetrics[0].validationCounts.synthesisProposed,2);
   assert.equal(oneAnalysisCalls.length,1);assert.ok(broad.analysisMetrics[0].reservedTokens<=8000);
   assert.equal(safeReads.filter(x=>!x.endsWith('/robots.txt')).length,2);
   assert.ok(candidateChecks.at(-1).candidateUrls.includes(oddUrl));
@@ -587,6 +587,101 @@ async function main(){
     return {ok:true,value};
   }}});
   assert.equal(mixedResponse.ok,true);
+  // Protocol-12 production trace reproduced three quoteMismatch decisions.
+  // Synthetic passages reproduce that exact punctuation pattern without
+  // committing the private trace or copying its source text into the repo.
+  const typographyEvidence=prepareEvidence(book,[
+    {confidence:'candidate',sourceKind:'candidate_page',sourceUrl:'https://example.org/typography-a',
+      researchText:'Testboek - Testauteur. Lina ziet een conflict over familie-eer. De twee families voeren een pizza-oorlog. Lina helpt haar vriendin.'},
+    {confidence:'candidate',sourceKind:'search_fragment',searchProvider:'tavily',sourceUrl:'https://example.org/typography-b',
+      researchText:'Testboek ‑ Testauteur. De familie‑eer speelt een grote rol. De ruzie eindigt na een gesprek.'},
+  ]);
+  assert.equal(typographyEvidence.length,2);
+  const a=typographyEvidence[0].id,b=typographyEvidence[1].id;
+  const typographyOutput={assessments:[
+    {sourceId:a,match:'same_work',quality:'substantive',identityQuote:'Testboek ‑ Testauteur'},
+    {sourceId:b,match:'same_work',quality:'substantive',identityQuote:'Testboek - Testauteur'}
+  ],claims:[
+    {type:'summary',relevance:'central',label:'Samenvatting van het verhaal',sourceId:a,quote:'De twee families voeren een pizza‑oorlog.'},
+    {type:'theme',relevance:'important',label:'Familie-eer',sourceId:a,quote:'familie‑eer'},
+    {type:'character',relevance:'central',label:'Lina helpt haar vriendin tijdens het conflict.',sourceId:a,quote:'Lina ziet een conflict over familie‑eer en helpt haar vriendin.'},
+    {type:'conflict',relevance:'central',label:'Pizza-oorlog tussen families',sourceId:a,quote:'De twee families voeren een pizza‑oorlog.'},
+    {type:'setting',relevance:'present',label:'Twee families',sourceId:a,quote:'De twee families'}
+  ]};
+  const typoCounts={},typoTrace={claims:[],assessments:[]};
+  const {validateAnalysisOutput}=require('../book-research-knowledge');
+  const typoResult=validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:typographyOutput,diagnostics:typoCounts,trace:typoTrace});
+  assert.equal(typoResult.length,3);
+  assert.deepEqual(typoTrace.claims.map(x=>x.reasons[0]),['invalidContent','accepted','quoteMismatch','accepted','accepted']);
+  assert.equal(typoCounts.quoteMismatch,1);assert.equal(typoCounts.candidateMatched,2);
+  assert.equal(typoCounts.summaryRejected,1);
+  // Both source and quote can use either hyphen; supplementary evidence
+  // must still match a single continuous passage. En/em dash is not a hyphen.
+  const goodSummary={type:'summary',relevance:'central',label:'Twee families raken in conflict over hun familie-eer. Na een gesprek eindigt de ruzie.',sourceId:a,
+    quote:'De twee families voeren een pizza‐oorlog.',support:[{sourceId:b,quote:'De familie-eer speelt een grote rol. De ruzie eindigt na een gesprek.'}]};
+  const supported=validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:{assessments:typographyOutput.assessments,claims:[goodSummary]}});
+  assert.equal(supported.length,1);assert.equal(supported[0].support.length,1);
+  for(const falseQuote of ['pizza–oorlog','pizza—oorlog','pizzaoorlog','pizza - oorlog']){
+    assert.equal(validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:{assessments:typographyOutput.assessments,claims:[{...goodSummary,quote:falseQuote}]}}),null);
+  }
+  assert.equal(validateAnalysisOutput({book,evidence:typographyEvidence,compact:true,value:{assessments:typographyOutput.assessments,claims:[{...goodSummary,support:[{sourceId:b,quote:'familie-eer eindigt na een gesprek'}]}]}}),null);
+  const actualPrompt=await analyzeBook({book,pages:sixPages,maxInputBytes:3800,coordinator:{ask:async task=>{
+    const example=task.system.match(/Fictief voorbeeld \(niet kopiëren\): (.*?)\. label is de eigenlijke informatie/);
+    assert.ok(example);
+    const parsed=JSON.parse(example[1]);
+    assert.ok(validClaimContent(parsed.claims[0]));
+    assert.notEqual(parsed.claims[0].label,parsed.claims[0].quote);
+    assert.match(task.system,/other_work alleen bij bewijs van ander werk of vervolg/);
+    assert.match(task.system,/aaneengesloten fragment/);
+    assert.ok(task.maxOutputTokens>=2800);
+    return {ok:false,status:'test_only'};
+  }}});
+  assert.equal(actualPrompt.ok,false);
+  // Protocol 14: a full book card without literal citations, including
+  // combined sources, text-only drafts, malformed references, field aliases
+  // and a sequel explicitly excluded by the model.
+  const cardDb={},cardCalls=[];
+  const cardResult=await analyzeBook({book,pages:sixPages,maxInputBytes:3800,synthesis:true,
+    coordinator:createCoordinator({providers:[{...smallCfg,models:['openai/gpt-oss-120b']}],commit:async fn=>fn(cardDb),now:()=>time,
+      fetchImpl:async(_url,options)=>{
+        const payload=JSON.parse(options.body),input=JSON.parse(payload.messages[1].content);
+        cardCalls.push(payload);
+        assert.deepEqual(payload.response_format,{type:'json_object'});
+        assert.match(payload.messages[0].content,/geen letterlijke citaten nodig/);
+        assert.ok(payload.max_completion_tokens>=2800);
+        const ids=input.sources.map(src=>src.id);
+        return new Response(JSON.stringify({usage:{total_tokens:2000},choices:[{finish_reason:'stop',message:{content:JSON.stringify({
+          bookCard:{
+            summary:{text:'Lilly bezoekt met haar vriendin de manege. Ze oefenen samen voor een wedstrijd die haar vriendin wint.',sources:[ids[0],ids[1],ids[2]]},
+            personages:[{text:'Lilly oefent met haar vriendin.',sources:[ids[0],ids[1]],sourceUrl:'https://evil.example/false'}],
+            themes:[{text:'Vriendschap',sources:[ids[4]],relevance:'central'}],
+            keywords:['Paarden',{text:'Wedstrijd',sources:[ids[1],'s99']}],
+            setting:[{text:'De manege',sources:[ids[3]],uncertain:true}],
+            conflict:[{text:'Voetbal in een ander boek',sources:[ids[5]]}],
+            extra:{text:'Een aanvullende inhoudelijke opmerking.',sources:[ids[0]]},
+            pageCount:{text:'999',sources:[ids[0]]}
+          },excludedSources:[ids[5]]
+        })}}]}));
+      }})
+  });
+  assert.equal(cardResult.ok,true);assert.equal(cardCalls.length,1);
+  assert.equal(cardResult.value.length,7);
+  const cardSummary=cardResult.value.find(c=>c.type==='summary');
+  assert.equal(cardSummary.support.length,2);assert.equal(cardSummary.quoteHash,null);
+  assert.equal(cardSummary.reviewMode,'ai_synthesis');assert.equal(cardSummary.evidenceStatus,'linked');
+  assert.ok(cardResult.value.every(c=>needsIndependentReview(c)&&c.status==='proposed'));
+  assert.ok(cardResult.value.some(c=>c.label==='Paarden'&&c.evidenceStatus==='unlinked'&&c.uncertain));
+  assert.ok(cardResult.value.some(c=>c.label==='Wedstrijd'&&c.evidenceStatus==='partial'));
+  assert.ok(cardResult.value.some(c=>c.type==='character'&&c.support.length===1));
+  assert.ok(cardResult.value.some(c=>c.fieldUnmapped&&c.type==='key_fact'));
+  assert.ok(cardResult.value.some(c=>c.type==='setting'&&c.uncertain));
+  assert.ok(!JSON.stringify(cardResult.value).includes('evil.example'));
+  assert.ok(!cardResult.value.some(c=>c.label==='999'||c.label.includes('Voetbal')));
+  assert.equal(cardResult.metrics[0].validationCounts.excludedSourcesOnly,1);
+  assert.equal(cardResult.metrics[0].validationCounts.editionFieldIgnored,1);
+  assert.equal(cardResult.metrics[0].validationCounts.draftWithoutSources,1);
+  assert.equal(cardResult.metrics[0].validationCounts.draftPartialSources,1);
+  assert.ok(cardResult.metrics[0].reservedTokens<=8000);
   const provisional=prepareEvidence(book,[generic]);
   const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
   assert.equal(proposals(book,provisional,unassessed),null);

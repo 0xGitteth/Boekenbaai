@@ -13,7 +13,7 @@ const {shouldProbe,recordCheck}=require('./book-enrichment-trial');
 // needing separately configured credentials are not newly probed here.
 const DIRECT_FREE_SOURCES=['boekenbase','bureau_isbn','easycb','open_library'];
 const MAX_JOBS=600,MAX_BATCH=20,LEASE_MS=10*60*1000;
-const BENCHMARK_VERSION=12;
+const BENCHMARK_VERSION=13;
 const BENCHMARK_INPUT_BYTES=3800;
 const BENCHMARK_LIMITS=Object.freeze({maxQueries:0,maxPages:0,maxAiRequests:1,maxSearchRequests:0,maxIsbnLookups:0,maxCoverCandidates:0});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -530,7 +530,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+    return {enabled,researchProtocol:14,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
       analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',limits:publicLimits(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),

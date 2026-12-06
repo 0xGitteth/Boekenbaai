@@ -101,3 +101,11 @@ Uitvoerruimte voldoende bij twee titels; 23 rijen afgewezen op veldcontrole, gee
 
 ### Diagnose vóór de volgende productieproef
 PR #468 bevat ook een expliciet ingeschakelde tijdelijke debugopname van één tekstproef. Leg daadwerkelijke aanvraag, broncorpus, antwoord, normalisatie, afwijzingen per rij en resultaat vast om de lokale validator zonder nieuwe AI- of zoekverzoeken te kunnen reproduceren. Alleen startende beheerder, 30 minuten servergeheugen, wisbaar, geen permanente opslag. Houd de volgende live proef beperkt tot één titel. Bij een mislukking eerst de opname analyseren en offline reproduceren voordat een nieuwe wijziging of live proef wordt voorgesteld.
+
+
+### Vervolg diagnostische productieproef PR #468 (6 december 2026)
+Eerste geldige opgeslagen voorstel en betrouwbare debugopname. Reproductie van de vijf beslissingen op de bewaarde uitvoer toont dat typografische koppeltekens twee geldige broncitaten deden afvallen. Protocol 13: beperkte Unicode-normalisatie voor alle citaatcontroles, voorbeeld met echte samenvattingstekst en expliciete werkidentiteit. Geen private trace in repository. Inhoudelijke kwaliteit (samenvatting, natuurlijk Nederlands, correcte bronidentiteit) blijft acceptatiepunt; een geaccepteerd voorstel alleen is niet voldoende voor automatische verrijking. Volgende productieproef met debug eerst één titel, zonder hogere budgetten.
+
+
+### Architectuurbesluit 6 december 2026: inhoudelijke AI-synthese
+De beheerder kiest expliciet voor de AI als auteur en beoordelaar van de inhoud, met Boekenbaai als mapper, opslag- en presentatielaag. Protocol 14 vervangt de verplichte letterlijke citaatcontrole voor regulier boekonderzoek door bronverwijzingen en duidelijke conceptstatus. Behoud geschikte inhoud, ook bij technische afwijkingen; geen verzonnen verificatie, editiegegevens uit generatieve tekst of automatische publicatie. Alle AI-synthese blijft onafhankelijk te beoordelen. Bewaar de debugroute voor offline reproductie; geen nieuwe reeks productieproeven vóór één bruikbare boekkaart. De bestaande goedgekeurde kennis en consumenten blijven compatibel. Volledige openbare kaartweergave en importintegratie zijn afzonderlijke ontwikkelstappen.
