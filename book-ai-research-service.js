@@ -102,7 +102,7 @@ function limitsFor(input){
   return out;
 }
 function resumeRevision(job){
-  return digest([job.id,job.revision,job.state,job.used,job.checkpoint,job.finishedAt,job.resumeCount||0]);
+  return digest([job.id,job.revision,job.state,job.used,job.checkpoint,job.reviewProgress||null,job.finishedAt,job.resumeCount||0]);
 }
 function remainingPageAttempts(job){
   // Old draft jobs without the pre-request counter cannot safely reclaim
@@ -111,8 +111,11 @@ function remainingPageAttempts(job){
     ?job.limits.maxPages-job.used.pages:0;
 }
 function canResume(job){
-  return ['paused','interrupted'].includes(job.state)&&remainingPageAttempts(job)>0
-    &&job.used.ai<job.limits.maxAiRequests
+  if(!['paused','interrupted'].includes(job.state))return false;
+  // A checkpointed writer draft can always be finalized for manual review,
+  // even when an interrupted final request already consumed the allowance.
+  if(Array.isArray(job.reviewProgress?.original))return true;
+  return remainingPageAttempts(job)>0&&job.used.ai<job.limits.maxAiRequests
     &&(Boolean(job.checkpoint?.sourceUrls?.length||job.checkpoint?.candidateUrls?.length||job.checkpoint?.pendingUrls?.length)
       ||((job.checkpoint?.intents?.length||0)<job.limits.maxQueries&&job.used.search<job.limits.maxSearchRequests));
 }
@@ -325,7 +328,16 @@ function recordCheckpoint(db,claim,checkpoint,now){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return false;
   const book=getLiveBook(db,job);
-  if(!book||!['search_started','sources_pending','search_finished','analysis_ready'].includes(checkpoint?.phase))return false;
+  if(!book||!['search_started','sources_pending','search_finished','analysis_ready','review_ready'].includes(checkpoint?.phase))return false;
+  const progress=checkpoint.reviewProgress;
+  if(progress){
+    // This is an internal server checkpoint, never a request body. Save
+    // only normalized draft proposals and safe, bounded planning data.
+    if(!Array.isArray(progress.original)||progress.original.length>40||progress.original.some(c=>c.identity!==job.identity||c.status!=='proposed'||!validClaimContent(c))
+      ||!Array.isArray(progress.sourceRefs)||progress.sourceRefs.length>12||!Array.isArray(progress.metrics)||progress.metrics.length>job.limits.maxAiRequests
+      ||(progress.queries!==null&&(!Array.isArray(progress.queries)||progress.queries.length>2))||Buffer.byteLength(JSON.stringify(progress),'utf8')>2000000)return false;
+    job.reviewProgress=structuredClone(progress);
+  }
   const target=targetFor(book);
   const urls=[...new Set([...(job.checkpoint?.sourceUrls||[]),...(Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
     .filter(p=>pageMatchesTarget(target,p)).map(p=>sourceReference(p.sourceUrl)).filter(Boolean)])].slice(0,12);
@@ -440,8 +452,15 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     return {ok:true,state:job.state};
   }
   const newAnalysis=Array.isArray(result.analysisMetrics)?result.analysisMetrics:[];
-  if(previousAnalysis.length||newAnalysis.length)
-    job.result.analysisMetrics=[...previousAnalysis,...newAnalysis].slice(0,job.limits.maxAiRequests);
+  if(previousAnalysis.length||newAnalysis.length){
+    // A resumed editorial phase already includes its checkpointed metrics.
+    // Avoid counting the same call twice in the visible job result.
+    let overlap=0;
+    if(job.reviewProgress)for(let n=Math.min(previousAnalysis.length,newAnalysis.length);n>0;n--){
+      if(JSON.stringify(previousAnalysis.slice(-n))===JSON.stringify(newAnalysis.slice(0,n))){overlap=n;break;}
+    }
+    job.result.analysisMetrics=[...previousAnalysis,...newAnalysis.slice(overlap)].slice(0,job.limits.maxAiRequests);
+  }
   if(result.editorialReview)job.result.editorialReview=result.editorialReview;
   if(result.analysisModel)job.result.analysisModel=result.analysisModel;
   const beforeRevision=job.revision;
@@ -473,6 +492,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     }
   }
   job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
+  if(job.state!=='paused')delete job.reviewProgress;
   if(!result.ok)job.error=result.status||'research_error';
   // Partial search success may still mean quota exhaustion. Stop the series.
   if(job.batchId&&result.status==='partial'&&store(db).batch?.state==='running'){
@@ -668,7 +688,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
         cachedSources:cachedResearchSources(loadDb(),claim.book),
         maxInputBytes:settings.analysisInputBytes,reviewer,reviewSlots:independentReviewSlots(claim.job.limits,reviewEnabled),
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
-        resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
+        resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages,reviewProgress:claim.job.reviewProgress||null}:null,
         isPaused:()=>stopped||paused(),
         reservePage:(url,revalidating)=>commit(db=>stopped||paused()?'paused':reservePageAttempt(db,claim.job,url,revalidating,now())),
         onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});
