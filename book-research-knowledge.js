@@ -707,7 +707,7 @@ async function reviewBook({book,evidence,analysis,coordinator}={}){
       diagnostics.invalidReview=1;return null;
     }
     const bump=key=>diagnostic(diagnostics,key);
-    const changes=new Map(),duplicates=new Set();
+    const changes=new Map(),duplicates=new Set(),alternatives=new Map();
     const refs=values=>[...new Set((Array.isArray(values)?values:values==null?[]:[values]).slice(0,24).map(normalizeSourceId))].filter(id=>known.has(id));
     // Reuse the writer's permissive normalization, including aliases and
     // unlinked drafts. Keep edition facts out of the content route.
@@ -725,7 +725,7 @@ async function reviewBook({book,evidence,analysis,coordinator}={}){
     for(const d of (Array.isArray(value.decisions)?value.decisions:[]).slice(0,80)){
       const id=typeof d?.id==='string'&&/^\d{1,2}$/.test(d.id)?Number(d.id):d?.id;
       if(!plainRow(d)||!Number.isInteger(id)||id<0||id>=original.length){bump('invalidReviewDecision');continue;}
-      if(changes.has(id)||duplicates.has(id)){changes.delete(id);duplicates.add(id);bump('duplicateReviewDecision');continue;}
+      if(changes.has(id)||duplicates.has(id)){changes.delete(id);alternatives.delete(id);duplicates.add(id);bump('duplicateReviewDecision');continue;}
       const c=original[id],action=enumText(d.action);let next=c,applied=action,partial=false;
       switch(action){
         case 'keep':break;
@@ -734,6 +734,7 @@ async function reviewBook({book,evidence,analysis,coordinator}={}){
           const candidate=normalize(d.replacement,c.type);
           if(!candidate||candidate.type!==c.type||candidate.evidenceStatus!=='linked'){
             next={...c,uncertain:true};applied='uncertain';partial=true;bump('invalidReviewReplacement');
+            if(candidate)alternatives.set(id,{...candidate,uncertain:true});
           }else next=candidate;
           break;
         }
@@ -749,8 +750,8 @@ async function reviewBook({book,evidence,analysis,coordinator}={}){
       changes.set(id,{next:{...c,uncertain:true},action:'uncertain',partial:true});bump('missingReviewDecision');
     }
     const claims=original.map((_,id)=>changes.get(id).next);let added=0;
-    for(const row of Array.isArray(value.additions)?value.additions.slice(0,40):[]){
-      const claim=normalize(row);
+    const extras=[...alternatives.values(),...(Array.isArray(value.additions)?value.additions.slice(0,40).map(row=>normalize(row)):[])];
+    for(const claim of extras){
       if(!claim){bump('invalidReviewAddition');continue;}
       if(claims.some(c=>c.type===claim.type&&norm(c.label)===norm(claim.label)&&norm(c.description)===norm(claim.description)))continue;
       if(claims.length>=40){bump('reviewCapacityReached');continue;}
