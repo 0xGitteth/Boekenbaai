@@ -1,4 +1,5 @@
 'use strict';
+const {createHash}=require('node:crypto');
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {discoverPages,parseResearchPage,rankResearchCandidates,cleanPublicResearchText}=require('./book-brave-fetch');
@@ -144,6 +145,32 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
+// Stable source IDs are provenance: clipping can leave gaps in the writer's
+// IDs. Never reuse one of those IDs, even if its passage cannot be recovered.
+function extendReviewEvidence(original,candidates,reserved=original.map(e=>e.id)){
+  const used=new Set([...reserved,...original.map(e=>e.id)]);
+  const hashes=new Set(original.map(e=>e.hash)),extra=[];let bytes=0;
+  for(const e of candidates){
+    if(hashes.has(e.hash)||original.some(old=>old.url===e.url&&old.text===e.text))continue;
+    const size=Buffer.byteLength(e.text,'utf8');
+    if(bytes+size>9000||extra.length>=4||original.length+extra.length>=12)continue;
+    const id=Array.from({length:12},(_,i)=>'s'+(i+1)).find(id=>!used.has(id));
+    if(!id)break;
+    used.add(id);hashes.add(e.hash);bytes+=size;extra.push({...e,id});
+  }
+  return [...original,...extra];
+}
+const sourceDescriptor=({id,url,provider,hash,sourceKind,text})=>({id,url,provider,hash,sourceKind,chars:Array.from(text).length});
+function recoverOriginalEvidence(refs,candidates){
+  return refs.flatMap(ref=>{
+    for(const e of candidates){
+      if(e.url!==ref.url||e.provider!==ref.provider||e.sourceKind!==ref.sourceKind)continue;
+      const text=Array.from(e.text).slice(0,ref.chars).join('').trimEnd();
+      if(createHash('sha256').update(text).digest('hex')===ref.hash)return [{...e,text,hash:ref.hash,id:ref.id}];
+    }
+    return [];
+  });
+}
 async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false,maxInputBytes,reviewer=null,reviewSlots=0}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
@@ -152,6 +179,11 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const extra=reviewer&&Number.isSafeInteger(reviewSlots)?Math.max(0,Math.min(2,reviewSlots,maxQueries-2)):0;
   const initialLimit=maxQueries-extra;
   const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x)||REVIEW_INTENTS.includes(x))),attempts=[];
+  // Persist only normalized proposals, bounded search terms and source
+  // descriptors, not source text. A resume never spends another writer or
+  // planner request for work that was already checkpointed.
+  let progress=resumeFrom?.reviewProgress?structuredClone(resumeFrom.reviewProgress):null;
+  const resumingReview=Boolean(progress);
   const additionalPages=new Map();
   function keepAdditional(intent,page){
     const ref=sourceReference(page?.sourceUrl);if(!ref)return;
@@ -218,14 +250,14 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     return allowed===true;
   }};
   async function checkpoint(phase){
-    if(await onCheckpoint({phase,intents:[...used],pages,candidateUrls:[...researchCandidates.keys()],attempts,sourceDiagnostics,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length})!==true)
+    if(await onCheckpoint({phase,intents:[...used],pages,candidateUrls:[...researchCandidates.keys()],attempts,sourceDiagnostics,pendingUrls:[...pending],pageAttempts:maxPages-attemptBudget.remaining,completedSearches:priorCompleted+attempts.length,reviewProgress:progress})!==true)
       throw Error('checkpoint_not_saved');
   }
   // No raw source body is kept in the durable job. On resume, revalidate
   // previously verified references within the ORIGINAL remaining page budget.
   // Never repeat a paid search intent merely to recover source text.
   if(resumeFrom&&attemptBudget.remaining>0){
-    const refs=[...new Set([...pending,...(resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean),...(resumeFrom.candidateUrls||[]).map(sourceReference).filter(Boolean)])].slice(0,12);
+    const refs=[...new Set([...pending,...(resumeFrom.sourceUrls||[]).map(sourceReference).filter(Boolean),...(resumeFrom.candidateUrls||[]).map(sourceReference).filter(Boolean),...(progress?.sourceRefs||[]).map(e=>sourceReference(e.url)).filter(Boolean)])].slice(0,12);
     if(refs.length){
       attemptBudget.revalidating=true;
       try{
@@ -280,7 +312,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     await checkpoint('search_finished');
     return true;
   }
-  for(let i=[...used].filter(x=>Object.hasOwn(INTENTS,x)).length;i<initialLimit&&used.size<maxQueries&&(!resumeFrom||attemptBudget.remaining>0)&&!halted();i++){
+  for(let i=[...used].filter(x=>Object.hasOwn(INTENTS,x)).length;!resumingReview&&i<initialLimit&&used.size<maxQueries&&(!resumeFrom||attemptBudget.remaining>0)&&!halted();i++){
     const intent=await nextIntent(target,allSources(),used,reviewer?null:coordinator);
     if(!intent){stop='intents_exhausted';break;}
     if(!await runSearch(intent))break;
@@ -288,52 +320,65 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   // Relevant public excerpts may inform explicitly marked review proposals;
   // no excerpt text enters the durable checkpoint or edition/cover evidence.
   await checkpoint('analysis_ready');
-  if(halted())return {ok:false,status:'paused',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const evidence=prepareAnalysisEvidence(book,analysisSources(),maxInputBytes,true);
-  if(!evidence.length)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const analysis=await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes,synthesis:true});
-  const analysisDetails={sourceCount:evidence.length,fragmentSourceCount:evidence.filter(e=>e.sourceKind==='search_fragment').length,candidatePageCount:evidence.filter(e=>e.sourceKind==='candidate_page').length,analysisMetrics:analysis.metrics||[]};
+  if(halted())return {ok:false,status:'paused',attempts,sourceDiagnostics,coverage:fields(allSources()),...(progress?{analysisMetrics:progress.metrics}: {})};
+  const recoveredCandidates=resumingReview?prepareEvidence(book,[...pages,...researchCandidates.values(),...cached].slice(0,12)):[];
+  const evidence=resumingReview?recoverOriginalEvidence(progress.sourceRefs,recoveredCandidates):prepareAnalysisEvidence(book,analysisSources(),maxInputBytes,true);
+  if(!evidence.length&&!resumingReview)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
+  const analysis=resumingReview?{ok:true,value:progress.original,provider:progress.provider,model:progress.model,metrics:progress.metrics}:await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes,synthesis:true});
+  const analysisDetails={sourceCount:resumingReview?progress.sourceRefs.length:evidence.length,fragmentSourceCount:(resumingReview?progress.sourceRefs:evidence).filter(e=>e.sourceKind==='search_fragment').length,candidatePageCount:(resumingReview?progress.sourceRefs:evidence).filter(e=>e.sourceKind==='candidate_page').length,analysisMetrics:[...(analysis.metrics||[])]};
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
+  if(reviewer&&!progress){
+    progress={original:analysis.value,provider:analysis.provider||null,model:analysis.model||null,sourceRefs:evidence.map(sourceDescriptor),queries:null,researchStatus:extra?'not_started':'not_requested',metrics:analysisDetails.analysisMetrics};
+    await checkpoint('review_ready');
+  }
   let claims=analysis.value,editorialReview=null;
-  if(reviewer){
-    let reviewEvidence=evidence,researchStatus=extra?'not_started':'not_requested',queriesUsed=0;
+  if(reviewer||resumingReview){
+    const pausedResult=()=>({ok:false,status:'paused',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())});
+    if(halted())return pausedResult();
     const available=REVIEW_INTENTS.slice(0,extra).filter(intent=>!used.has(intent)).slice(0,Math.max(0,maxQueries-used.size));
-    if(available.length&&!halted()){
-      const planned=await planReviewResearch({book,evidence,analysis,coordinator:reviewer,maxQueries:available.length});
-      analysisDetails.analysisMetrics.push(...(planned.metrics||[]));
-      researchStatus=planned.ok?'no_additional_search_needed':planned.status||'planning_unavailable';
-      if(planned.ok&&planned.value.length){
-        researchStatus='searched';
-        for(const [index,terms] of planned.value.entries()){
-          if(halted()||!available[index]){researchStatus='partial_search';break;}
-          queriesUsed++;
-          if(!await runSearch(available[index],terms)){researchStatus='partial_search';break;}
-        }
-        // Preserve the writer's exact original source IDs and hashes. Use
-        // longer new passages for the reviewer, rather than clipping the
-        // original corpus again and invalidating its source references.
-        const existing=new Set(evidence.map(e=>e.hash));
-        const groups=[...additionalPages.values()].map(group=>[...group.values()].sort((a,b)=>Number(a.sourceKind==='search_fragment')-Number(b.sourceKind==='search_fragment')));
-        const selected=[];for(let i=0;i<6;i++)for(const group of groups)if(group[i])selected.push(group[i]);
-        const candidates=prepareEvidence(book,selected.slice(0,8));
-        const extraEvidence=[];let bytes=0;
-        for(const e of candidates){
-          if(existing.has(e.hash)||evidence.some(old=>old.url===e.url&&old.text===e.text))continue;
-          const size=Buffer.byteLength(e.text,'utf8');
-          if(bytes+size>9000||extraEvidence.length>=4||evidence.length+extraEvidence.length>=12)continue;
-          existing.add(e.hash);bytes+=size;extraEvidence.push({...e,id:'s'+(evidence.length+extraEvidence.length+1)});
-        }
-        reviewEvidence=[...evidence,...extraEvidence];
-        if(researchStatus==='searched'&&!extraEvidence.length)researchStatus='no_new_sources';
+    if(progress.queries===null){
+      if(available.length&&reviewer){
+        const planningEvidence=resumingReview?extendReviewEvidence(evidence,recoveredCandidates,progress.sourceRefs.map(e=>e.id)):evidence;
+        const planned=await planReviewResearch({book,evidence:planningEvidence,analysis,coordinator:reviewer,maxQueries:available.length});
+        analysisDetails.analysisMetrics.push(...(planned.metrics||[]));
+        // A pause before a request is reserved leaves the plan pending.
+        if(halted()&&!planned.ok&&!planned.metrics?.length)return pausedResult();
+        progress.queries=planned.ok?planned.value.map((terms,i)=>({intent:available[i],terms})):[];
+        progress.researchStatus=planned.ok?(planned.value.length?'searched':'no_additional_search_needed'):planned.status||'planning_unavailable';
+      }else progress.queries=[];
+      progress.metrics=analysisDetails.analysisMetrics;
+      await checkpoint('review_ready');
+    }
+    for(const {intent,terms} of progress.queries){
+      if(used.has(intent))continue;
+      if(halted())return pausedResult();
+      if(!reviewer||!available.includes(intent)||!await runSearch(intent,terms)){
+        progress.researchStatus='partial_search';await checkpoint('review_ready');break;
       }
     }
-    const reviewed=halted()?{ok:false,status:'paused'}:await reviewBook({book,evidence:reviewEvidence,analysis,coordinator:reviewer});
+    if(halted())return pausedResult();
+    const groups=[...additionalPages.values()].map(group=>[...group.values()].sort((a,b)=>Number(a.sourceKind==='search_fragment')-Number(b.sourceKind==='search_fragment')));
+    const selected=[];for(let i=0;i<6;i++)for(const group of groups)if(group[i])selected.push(group[i]);
+    const candidates=[...prepareEvidence(book,selected.slice(0,8)),...recoveredCandidates];
+    const reviewEvidence=extendReviewEvidence(evidence,candidates,progress.sourceRefs.map(e=>e.id));
+    const extraSources=reviewEvidence.length-evidence.length;
+    let researchStatus=progress.researchStatus;
+    if(researchStatus==='searched'&&!extraSources)researchStatus='no_new_sources';
+    // On restart original search excerpts may no longer be recoverable.
+    // Keep their original provenance, but do not claim independent
+    // confirmation of a passage the reviewer did not receive.
+    const reviewAnalysis=resumingReview?{...analysis,value:analysis.value.map(c=>{
+      const refs=[c,...(c.support||[])].filter(x=>x.sourceHash);
+      return refs.some(x=>!reviewEvidence.some(e=>e.url===x.sourceUrl&&e.provider===(x.sourceProvider||null)&&e.hash===x.sourceHash))?{...c,uncertain:true}:c;
+    })}:analysis;
+    const reviewed=reviewer?await reviewBook({book,evidence:reviewEvidence,analysis:reviewAnalysis,coordinator:reviewer}):{ok:false,status:'not_configured'};
     analysisDetails.analysisMetrics.push(...(reviewed.metrics||[]));
-    editorialReview={status:reviewed.ok?(reviewed.value.partial?'partial_review':'reviewed'):reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,researchStatus,queriesUsed,additionalSources:reviewEvidence.length-evidence.length,...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
-    if(reviewed.ok)claims=reviewed.value.claims;
+    if(halted()&&!reviewed.ok&&!reviewed.metrics?.length)return pausedResult();
+    editorialReview={status:reviewed.ok?(reviewed.value.partial?'partial_review':'reviewed'):reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,researchStatus,queriesUsed:REVIEW_INTENTS.filter(intent=>used.has(intent)).length,additionalSources:extraSources,...(resumingReview?{recoveredOriginalSources:evidence.length}:{}),...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
+    claims=reviewed.ok?reviewed.value.claims:reviewAnalysis.value;
   }
   const researchIncomplete=editorialReview&&!['not_requested','no_additional_search_needed','searched'].includes(editorialReview.researchStatus);
   return {ok:true,status:stop==='search_unavailable'||researchIncomplete||editorialReview&&editorialReview.status!=='reviewed'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims,
      analysisProvider:analysis.provider||null,analysisModel:analysis.model||null,...analysisDetails,...(editorialReview?{editorialReview}:{})};
 }
-module.exports={INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};
+module.exports={extendReviewEvidence,recoverOriginalEvidence,INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};
