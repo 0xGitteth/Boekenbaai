@@ -393,11 +393,12 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
         for(const metric of job.result?.analysisMetrics||[]){
-          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s'+(Number.isFinite(metric.timeoutMs)?' / '+(metric.timeoutMs/1000)+' s time-outgrens':'')+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
+          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':metric.purpose==='review_plan'?'Onafhankelijke onderzoeksplanning: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s'+(Number.isFinite(metric.timeoutMs)?' / '+(metric.timeoutMs/1000)+' s time-outgrens':'')+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
         }
         const editorial=job.result?.editorialReview;
         if(editorial){
           item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':editorial.status==='partial_review'?'Onafhankelijke beoordeling deels bruikbaar. Correcties en onzeker gemarkeerde oorspronkelijke voorstellen zijn behouden.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Alleen het oorspronkelijke, nog niet onafhankelijk beoordeelde schrijversconcept is beschikbaar.'));
+          if(editorial.researchStatus&&editorial.researchStatus!=='not_requested')item.append(make('p','hint','Aanvullend onderzoek: '+editorial.researchStatus+' · '+(editorial.queriesUsed||0)+' zoekrichtingen · '+(editorial.additionalSources||0)+' aanvullende bronpassages.'));
           const detail=make('details');detail.append(make('summary','','Oorspronkelijk AI-concept en beoordelingsbeslissingen'));
           const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.requestedAction==='remove'?'flagged_remove':d.action]));
           const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd',flagged_remove:'Voorgesteld voor verwijdering; behouden ter controle'};
@@ -575,7 +576,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         providers.replaceChildren(make('p','hint',names.length?'Ingestelde diensten: '+names.join(', '):'Nog geen diensten ingesteld.'));
         providers.append(make('p','hint',data.buildCommit?'Live commit: '+data.buildCommit:'Live commit niet beschikbaar.'));
         if(Number.isInteger(data.researchProtocol))providers.append(make('p','hint','Inhoudelijk onderzoeksprotocol '+data.researchProtocol));
-        if(data.reviewer)providers.append(make('p','hint','Onafhankelijke beoordelaar: '+data.reviewer.provider+' · '+data.reviewer.model+'. Kies minimaal twee AI-verzoeken voor een beoordeelde proef.'));
+        if(data.reviewer)providers.append(make('p','hint','Onafhankelijke beoordelaar: '+data.reviewer.provider+' · '+data.reviewer.model+'. Kies twee AI-verzoeken voor beoordeling, of drie AI-verzoeken en minimaal drie zoekrichtingen en zoekverzoeken voor gericht vervolgonderzoek.'));
         if(data.auto)providers.append(make('p','hint','Automatische toepassing: '+Object.entries(data.auto).map(([k,v])=>({knowledge:'kennis',edition:'editie',cover:'omslag',coverUpgrade:'omslagverbetering'}[k]||k)+': '+(v?'aan':'uit')).join(' · ')));
         for(const p of [...(data.providers||[]),...(data.searchProviders||[])]){
           if(!p.limits)continue;
@@ -621,8 +622,8 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
       const book=(data.books||[]).find(b=>b.id===bookSelect.value);
       if(!book)return;
       const chosen=selectedLimits();if(!chosen)return;
-      if(debug&&((chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&data.reviewer))||chosen.maxCoverCandidates!==0||chosen.maxIsbnLookups!==0||Object.values(data.auto||{}).some(Boolean))){
-        feedback.textContent='Voor debug: één AI-verzoek, of twee met een ingestelde onafhankelijke beoordelaar. Geen aanvullende ISBN- of omslagopvragen en automatische toepassing uit.';return;
+      if(debug&&((chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&data.reviewer)&&!(chosen.maxAiRequests===3&&data.reviewer&&chosen.maxQueries>=3&&chosen.maxSearchRequests>=3))||chosen.maxCoverCandidates!==0||chosen.maxIsbnLookups!==0||Object.values(data.auto||{}).some(Boolean))){
+        feedback.textContent='Voor debug: één AI-verzoek, twee met beoordelaar, of drie met beoordelaar en minimaal drie zoekrichtingen en zoekverzoeken. Geen aanvullende ISBN- of omslagopvragen en automatische toepassing uit.';return;
       }
       if(debug&&!window.confirm('Tijdelijk de exacte openbare broninvoer en AI-uitvoer voor deze proef vastleggen? Alleen zichtbaar voor jou, maximaal 30 minuten in servergeheugen. Bewaar of deel geen persoonlijke of geheime gegevens.'))return;
       if(!window.confirm('Start onderzoek naar '+book.title+' met maximaal '+chosen.maxSearchRequests+
