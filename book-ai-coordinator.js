@@ -192,7 +192,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         // A full independent Cloudflare review may need longer than a short
         // Groq analysis. Keep a single bounded request; no retry or extra quota.
-        const deadlineMs=c.id==='cloudflare'&&purpose==='review'?Math.max(1000,Math.min(60000,Math.max(timeoutMs,60000))):Math.min(60000,Math.max(1000,timeoutMs));
+        const deadlineMs=c.id==='cloudflare'&&purpose==='review'?60000:Math.min(60000,Math.max(1000,timeoutMs));
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),deadlineMs);
         let outcome='invalid_response',mustBlock=false,reportedTokens=null;
         const startedAt=now(),validationCounts={};
