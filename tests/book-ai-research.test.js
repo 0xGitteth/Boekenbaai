@@ -765,6 +765,14 @@ async function main(){
   const updatedReview=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},coordinator:{ask:async task=>({ok:true,value:task.validate({decisions:prose.map((c,id)=>id===7?{id,action:'replace',replacement:{type:c.type,text:c.label,description:'De vrienden steunen elkaar.',sources:[sourceIds[1]]}}:{id,action:'keep'}),additions:[]})})}});
   assert.equal(updatedReview.value.claims[7].conceptId,friendship.conceptId);
   assert.equal(updatedReview.value.claims[7].description,'De vrienden steunen elkaar.');
+  const partialReview=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},coordinator:{ask:async task=>({ok:true,value:task.validate({decisions:[{id:0,action:'keep'},{id:1,action:'replace',replacement:{type:'character',text:'Lina verzorgt paarden.',sources:[]}},{id:2,action:'remove',sources:[sourceIds[0]]}],additions:[{type:'fact',text:'De vrienden trainen voor een wedstrijd.',sources:[sourceIds[0]],relevance:'medium'},{type:'fact',text:'De uitgever van het boek is Moon.',sources:[sourceIds[0]]}]},{})})}});
+  assert.equal(partialReview.value.partial,true);
+  assert.equal(partialReview.value.claims.length,9);
+  assert.equal(partialReview.value.claims[1].label,prose[1].label);
+  assert.equal(partialReview.value.claims[1].uncertain,true);
+  assert.equal(partialReview.value.claims[2].uncertain,true);
+  assert.equal(partialReview.value.decisions.find(d=>d.id===2).requestedAction,'remove');
+  assert.equal(partialReview.value.claims.at(-1).type,'key_fact');
   // A Cloudflare review gets more time without changing reservations or the
   // deadline for the writer. A mocked response needs no provider traffic.
   const timingDb={};
