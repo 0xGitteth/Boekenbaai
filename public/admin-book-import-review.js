@@ -393,11 +393,11 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
         for(const metric of job.result?.analysisMetrics||[]){
-          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
+          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s'+(Number.isFinite(metric.timeoutMs)?' / '+(metric.timeoutMs/1000)+' s time-outgrens':'')+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
         }
         const editorial=job.result?.editorialReview;
         if(editorial){
-          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Oorspronkelijk concept behouden.'));
+          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Alleen het oorspronkelijke, nog niet onafhankelijk beoordeelde schrijversconcept is beschikbaar.'));
           const detail=make('details');detail.append(make('summary','','Oorspronkelijk AI-concept en beoordelingsbeslissingen'));
           const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.action]));
           const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd'};
