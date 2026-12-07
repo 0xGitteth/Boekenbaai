@@ -286,13 +286,20 @@ function claimJob(db,now){
   job.state='running';job.lease=randomUUID();job.leaseUntil=now+LEASE_MS;
   return {job:structuredClone(job),book:structuredClone(book)};
 }
+function independentReviewSlots(limits,reviewEnabled){
+  return reviewEnabled&&limits.maxAiRequests>=3?Math.max(0,Math.min(2,limits.maxQueries-2,limits.maxSearchRequests-2)):0;
+}
 function reserveForJob(db,claim,kind,purpose,now,run,reviewEnabled=false){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!getLiveBook(db,job))
     return {ok:false,status:'stale_job'};
   const max=kind==='ai'?job.limits.maxAiRequests:job.limits.maxSearchRequests;
   // Do not let planning consume the final analysis allowance.
-  const ceiling=kind==='ai'&&purpose==='plan'?max-(reviewEnabled?2:1):kind==='ai'&&purpose==='analysis'&&reviewEnabled?max-1:max;
+  const extra=independentReviewSlots(job.limits,reviewEnabled);
+  const ceiling=kind==='ai'&&purpose==='plan'?max-(reviewEnabled?(extra?3:2):1)
+    :kind==='ai'&&purpose==='analysis'&&reviewEnabled?max-(extra?2:1)
+    :kind==='ai'&&purpose==='review_plan'?max-1
+    :kind==='search'&&purpose==='initial_search'&&extra?max-extra:max;
   if(job.used[kind]>=ceiling)return {ok:false,status:'job_limit'};
   const permit=run();
   if(permit?.ok){job.used[kind]++;job.leaseUntil=now+LEASE_MS;}
@@ -554,7 +561,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     }
     const chosen=benchmark?BENCHMARK_LIMITS:limitsFor(input?.limits);
     const capture=input?.debug===true;
-    if(capture&&(benchmark||!chosen||(chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&settings.reviewer))||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
+    if(capture&&(benchmark||!chosen||(chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&settings.reviewer)&&!(chosen.maxAiRequests===3&&independentReviewSlots(chosen,Boolean(settings.reviewer))))||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
       ||settings.autoKnowledge===true||settings.autoEdition===true||settings.autoCover===true||settings.autoCoverUpgrade===true))
       return {ok:false,status:'debug_requires_single_manual_trial'};
     const result=await commit(db=>paused()?{ok:false,status:'paused'}:enqueue(db,{actorId,bookId:input?.bookId,
@@ -659,7 +666,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       }
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
         cachedSources:cachedResearchSources(loadDb(),claim.book),
-        maxInputBytes:settings.analysisInputBytes,reviewer,
+        maxInputBytes:settings.analysisInputBytes,reviewer,reviewSlots:independentReviewSlots(claim.job.limits,reviewEnabled),
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
         resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
         isPaused:()=>stopped||paused(),
