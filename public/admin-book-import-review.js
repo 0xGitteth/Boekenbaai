@@ -397,10 +397,10 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
         }
         const editorial=job.result?.editorialReview;
         if(editorial){
-          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Alleen het oorspronkelijke, nog niet onafhankelijk beoordeelde schrijversconcept is beschikbaar.'));
+          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':editorial.status==='partial_review'?'Onafhankelijke beoordeling deels bruikbaar. Correcties en onzeker gemarkeerde oorspronkelijke voorstellen zijn behouden.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Alleen het oorspronkelijke, nog niet onafhankelijk beoordeelde schrijversconcept is beschikbaar.'));
           const detail=make('details');detail.append(make('summary','','Oorspronkelijk AI-concept en beoordelingsbeslissingen'));
-          const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.action]));
-          const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd'};
+          const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.requestedAction==='remove'?'flagged_remove':d.action]));
+          const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd',flagged_remove:'Voorgesteld voor verwijdering; behouden ter controle'};
           (editorial.original||[]).forEach((c,i)=>detail.append(make('p','hint',(labels[decisions.get(i)]||'Niet beoordeeld')+' · '+c.type+': '+c.label+(c.description?' · '+c.description:''))));
           item.append(detail);
         }
