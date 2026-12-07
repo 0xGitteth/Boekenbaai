@@ -153,6 +153,18 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   const initialLimit=maxQueries-extra;
   const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x)||REVIEW_INTENTS.includes(x))),attempts=[];
   const additionalPages=new Map();
+  function keepAdditional(intent,page){
+    const ref=sourceReference(page?.sourceUrl);if(!ref)return;
+    if(!additionalPages.has(intent))additionalPages.set(intent,new Map());
+    const group=additionalPages.get(intent),previous=group.get(ref);
+    if(previous){if(previous.sourceKind==='search_fragment'&&page.sourceKind!=='search_fragment')group.set(ref,page);return;}
+    if(group.size>=6){
+      if(page.sourceKind==='search_fragment')return;
+      const fragment=[...group].reverse().find(([,p])=>p.sourceKind==='search_fragment');
+      if(!fragment)return;group.delete(fragment[0]);
+    }
+    group.set(ref,page);
+  }
   const priorCompleted=resumeFrom?.completedSearches||0;
   const cached=Array.isArray(cachedSources)?cachedSources.slice(0,6):[];
   const fragments=new Map(),researchCandidates=new Map();
@@ -239,7 +251,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     for(const candidate of ranked){
       const fragment=fragmentPage(target,candidate,result.provider);
       if(!fragment)continue;
-      if(terms&&additionalPages.size<8&&!additionalPages.has(fragment.sourceUrl))additionalPages.set(fragment.sourceUrl,fragment);
+      if(terms)keepAdditional(intent,fragment);
       const prior=fragments.get(fragment.sourceUrl);
       if(prior&&prior.researchText.length>=fragment.researchText.length)continue;
       if(!prior&&fragments.size>=6)continue;
@@ -257,12 +269,12 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
       // not consume all page attempts before the next search can run.
       const share=Math.min(attemptBudget.remaining,Math.ceil(attemptBudget.remaining/Math.max(1,maxQueries-used.size+1)));
       const queryBudget={...attemptBudget,remaining:share};
-      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic,onResearchCandidate:p=>{const accepted=keepCandidate(p);if(terms&&accepted&&additionalPages.size<8)additionalPages.set(p.sourceUrl,p);return accepted;}});}
+      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic,onResearchCandidate:p=>{const accepted=keepCandidate(p);if(terms&&accepted)keepAdditional(intent,p);return accepted;}});}
       catch{pageError=true;}
       finally{attemptBudget.remaining-=share-queryBudget.remaining;}
       if(pageError){attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');return true;}
     }
-    for(const p of found){keep(p);if(terms&&additionalPages.size<8)additionalPages.set(p.sourceUrl,p);}
+    for(const p of found){keep(p);if(terms)keepAdditional(intent,p);}
     for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});
     await checkpoint('search_finished');
@@ -301,7 +313,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
         // longer new passages for the reviewer, rather than clipping the
         // original corpus again and invalidating its source references.
         const existing=new Set(evidence.map(e=>e.hash));
-        const candidates=prepareEvidence(book,[...additionalPages.values()].sort((a,b)=>Number(a.sourceKind==='search_fragment')-Number(b.sourceKind==='search_fragment')).slice(0,6));
+        const groups=[...additionalPages.values()].map(group=>[...group.values()].sort((a,b)=>Number(a.sourceKind==='search_fragment')-Number(b.sourceKind==='search_fragment')));
+        const selected=[];for(let i=0;i<6;i++)for(const group of groups)if(group[i])selected.push(group[i]);
+        const candidates=prepareEvidence(book,selected.slice(0,8));
         const extraEvidence=[];let bytes=0;
         for(const e of candidates){
           if(existing.has(e.hash)||evidence.some(old=>old.url===e.url&&old.text===e.text))continue;
@@ -310,6 +324,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
           existing.add(e.hash);bytes+=size;extraEvidence.push({...e,id:'s'+(evidence.length+extraEvidence.length+1)});
         }
         reviewEvidence=[...evidence,...extraEvidence];
+        if(researchStatus==='searched'&&!extraEvidence.length)researchStatus='no_new_sources';
       }
     }
     const reviewed=halted()?{ok:false,status:'paused'}:await reviewBook({book,evidence:reviewEvidence,analysis,coordinator:reviewer});
@@ -317,7 +332,8 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     editorialReview={status:reviewed.ok?(reviewed.value.partial?'partial_review':'reviewed'):reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,researchStatus,queriesUsed,additionalSources:reviewEvidence.length-evidence.length,...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
     if(reviewed.ok)claims=reviewed.value.claims;
   }
-  return {ok:true,status:stop==='search_unavailable'||editorialReview&&editorialReview.status!=='reviewed'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims,
+  const researchIncomplete=editorialReview&&!['not_requested','no_additional_search_needed','searched'].includes(editorialReview.researchStatus);
+  return {ok:true,status:stop==='search_unavailable'||researchIncomplete||editorialReview&&editorialReview.status!=='reviewed'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims,
      analysisProvider:analysis.provider||null,analysisModel:analysis.model||null,...analysisDetails,...(editorialReview?{editorialReview}:{})};
 }
 module.exports={INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};
