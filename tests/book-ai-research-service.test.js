@@ -250,6 +250,67 @@ async function main(){
   assert.ok(independentDb.aiResearchQuota.cloudflare.day.tokens<=9000);
   assert.ok(independentService.readDebug({jobId:independentJob.id},actor).trace.events.some(e=>e.stage==='request'&&e.body.max_tokens===512));
   independentService.stop();
+  // A pause during the final targeted search must retain the writer and
+  // completed reviewer plan even across a database serialization/restart.
+  let followPaused=false,followDb=database(),followSearches=0,followWriters=0,followPlans=0,followReviews=0,followReads=0;
+  const followUrl='https://example.org/followup-perspective';
+  const followText='Testboek — Testauteur. Lina is zelf de ik-verteller. Zij beschrijft vanuit haar eigen perspectief hoe ze leert paardrijden.';
+  const makeFollowService=()=>createResearchService({settings:independentSettings,loadDb:()=>followDb,commit:async fn=>fn(followDb),now:()=>now,autoSchedule:false,paused:()=>followPaused,
+    fetchImpl:async(url,options)=>{
+      const payload=JSON.parse(options.body);
+      const response=content=>new Response(JSON.stringify({usage:{total_tokens:900},choices:[{finish_reason:'stop',message:{content:JSON.stringify(content)}}]}));
+      if(url.includes('tavily')){
+        followSearches++;
+        if(followSearches===3){followPaused=true;assert.ok(payload.query.includes('vertelperspectief'));}
+        return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:followSearches===3?followUrl:'https://example.org/followup-original',content:followSearches===3?followText:story}]}));
+      }
+      const input=JSON.parse(payload.messages[1].content);
+      if(url.includes('groq')){
+        followWriters++;
+        return response({bookCard:{summary:{text:'Lina en haar vriendin trainen samen voor een paardrijwedstrijd.',sources:[input.sources[0].id]}}});
+      }
+      if(payload.max_tokens===512){followPlans++;return response({queries:['vertelperspectief']});}
+      followReviews++;
+      const newSource=input.sources.find(s=>s.text.includes('ik-verteller'));
+      assert.ok(newSource);assert.equal(input.draft.length,1);
+      assert.equal(input.draft[0].sources.length,0,'unrecoverable fragment must not acquire a new source ID');
+      assert.equal(input.draft[0].uncertain,true);
+      return response({decisions:[{id:0,action:'keep'}],additions:[{type:'perspective',text:'Lina vertelt in de ik-vorm.',sources:[newSource.id]}]});
+    },readPages:async(input,target,{attemptBudget,onResearchCandidate})=>{
+      if(!attemptBudget.revalidating)return [];
+      const url=input.pages[0].url;assert.equal(url,followUrl);
+      assert.equal(await attemptBudget.reserve(url,true),true);
+      attemptBudget.remaining--;attemptBudget.visited.add(url);followReads++;
+      assert.equal(onResearchCandidate({sourceUrl:url,confidence:'candidate',sourceKind:'candidate_page',researchText:followText}),true);
+      return [];
+    }});
+  let followService=makeFollowService();
+  const followBody={...combinedBody,limits:{...combinedBody.limits,maxAiRequests:3,maxQueries:3,maxSearchRequests:3,maxPages:4}};
+  assert.equal((await followService.start(followBody,actor)).ok,true);
+  assert.equal((await followService.runOnce()).state,'paused');
+  let followJob=followService.status(actor).jobs[0];
+  assert.equal(followJob.canResume,true);
+  assert.deepEqual([followSearches,followWriters,followPlans,followReviews,followReads],[3,1,1,0,0]);
+  assert.deepEqual(followJob.checkpoint.pendingUrls,[followUrl]);
+  assert.ok(!JSON.stringify(followDb.aiBookResearch).includes('BRONTEKST_MARKER'));
+  assert.ok(!JSON.stringify(followDb.aiBookResearch).includes(followText));
+  assert.equal(followDb.aiBookResearch.jobs[0].reviewProgress.original.length,1);
+  assert.equal(followJob.reviewProgress,undefined,'internal checkpoint is not a public field');
+  followService.stop();followDb=JSON.parse(JSON.stringify(followDb));followPaused=false;followService=makeFollowService();
+  followJob=followService.status(actor).jobs[0];
+  assert.equal((await followService.resume({jobId:followJob.id,revision:followJob.resumeRevision,confirm:true},actor)).ok,true);
+  assert.equal((await followService.runOnce()).state,'review');
+  followJob=followService.status(actor).jobs[0];
+  assert.deepEqual([followSearches,followWriters,followPlans,followReviews,followReads],[3,1,1,1,1]);
+  assert.deepEqual([followJob.used.search,followJob.used.ai,followJob.used.pages],[3,3,1]);
+  assert.equal(followJob.result.analysisMetrics.length,3);
+  assert.equal(followJob.result.editorialReview.recoveredOriginalSources,0);
+  assert.equal(followJob.result.claims[0].uncertain,true);
+  assert.ok(followJob.result.claims.some(c=>c.type==='perspective'&&c.sourceUrl===followUrl));
+  assert.equal(followJob.canResume,false);
+  assert.equal(followDb.aiBookResearch.jobs[0].reviewProgress,undefined);
+  assert.equal(approvedKnowledge(followDb,followDb.books[0]).length,0);
+  followService.stop();
   const traceId=combinedJob.id;
   assert.equal(combinedService.status(actor).debug.available,true);
   assert.equal(combinedService.status('teacher').debug,null);
