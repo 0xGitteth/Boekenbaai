@@ -416,7 +416,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   if(!getLiveBook(db,job)){job.state='stale';job.error='stale_book';settleBatch(store(db),job,now);return {ok:false,status:'stale_book'};}
   if(!result||typeof result!=='object'){job.state='error';job.error='research_error';settleBatch(store(db),job,now);return {ok:false,status:'research_error'};}
   const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed'&&validClaimContent(c))
-    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash,...(Array.isArray(c.support)?c.support.map(x=>[x.sourceUrl,x.sourceHash,x.quoteHash]):[])])}));
+    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash,...(Array.isArray(c.support)?c.support.map(x=>[x.sourceUrl,x.sourceHash,x.quoteHash]):[]),...(c.description?[['description',c.description]]:[])])}));
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
   const previousAnalysis=Array.isArray(job.result?.analysisMetrics)?job.result.analysisMetrics:[];
