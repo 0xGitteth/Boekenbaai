@@ -336,7 +336,6 @@ function recordCheckpoint(db,claim,checkpoint,now){
     if(!Array.isArray(progress.original)||progress.original.length>40||progress.original.some(c=>c.identity!==job.identity||c.status!=='proposed'||!validClaimContent(c))
       ||!Array.isArray(progress.sourceRefs)||progress.sourceRefs.length>12||!Array.isArray(progress.metrics)||progress.metrics.length>job.limits.maxAiRequests
       ||(progress.queries!==null&&(!Array.isArray(progress.queries)||progress.queries.length>2))||Buffer.byteLength(JSON.stringify(progress),'utf8')>2000000)return false;
-    job.reviewProgress=structuredClone(progress);
   }
   const target=targetFor(book);
   const urls=[...new Set([...(job.checkpoint?.sourceUrls||[]),...(Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
@@ -345,6 +344,7 @@ function recordCheckpoint(db,claim,checkpoint,now){
   const pageAttempts=checkpoint.pageAttempts;
   if(!Number.isSafeInteger(pageAttempts)||pageAttempts<0||pageAttempts>job.limits.maxPages
     ||pageAttempts<(job.used.pages||0))return false;
+  if(progress)job.reviewProgress=structuredClone(progress);
   job.used.pages=pageAttempts;
   // Never persist raw snippets, research text or prompts. Retain the verified
   // URLs, completed/started intent progress and exact edition observations.
