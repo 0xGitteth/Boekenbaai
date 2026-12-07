@@ -767,7 +767,8 @@ async function main(){
   assert.equal(updatedReview.value.claims[7].description,'De vrienden steunen elkaar.');
   const partialReview=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},coordinator:{ask:async task=>({ok:true,value:task.validate({decisions:[{id:0,action:'keep'},{id:1,action:'replace',replacement:{type:'character',text:'Lina verzorgt paarden.',sources:[]}},{id:2,action:'remove',sources:[sourceIds[0]]}],additions:[{type:'fact',text:'De vrienden trainen voor een wedstrijd.',sources:[sourceIds[0]],relevance:'medium'},{type:'fact',text:'De uitgever van het boek is Moon.',sources:[sourceIds[0]]}]},{})})}});
   assert.equal(partialReview.value.partial,true);
-  assert.equal(partialReview.value.claims.length,9);
+  assert.equal(partialReview.value.claims.length,10);
+  assert.ok(partialReview.value.claims.some(c=>c.label==='Lina verzorgt paarden.'&&c.uncertain&&c.evidenceStatus==='unlinked'));
   assert.equal(partialReview.value.claims[1].label,prose[1].label);
   assert.equal(partialReview.value.claims[1].uncertain,true);
   assert.equal(partialReview.value.claims[2].uncertain,true);
@@ -775,11 +776,17 @@ async function main(){
   assert.equal(partialReview.value.claims.at(-1).type,'key_fact');
   // A Cloudflare review gets more time without changing reservations or the
   // deadline for the writer. A mocked response needs no provider traffic.
-  const timingDb={};
-  const timingCoordinator=createCoordinator({providers:[cf],commit:async fn=>fn(timingDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:'{"ok":true}'}}]}))});
+  const timingDb={},timingBodies=[];
+  const timingCoordinator=createCoordinator({providers:[cf],commit:async fn=>fn(timingDb),now:()=>time,fetchImpl:async(_url,options)=>{
+    const payload=JSON.parse(options.body);timingBodies.push(payload);
+    return new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:payload.chat_template_kwargs?'```json\n{"ok":true}\n```':'{"ok":true}'}}]}));
+  }});
   const timedReview=await timingCoordinator.ask({purpose:'review',system:'test',input:'public metadata',validate:x=>x.ok?x:null});
   const timedAnalysis=await timingCoordinator.ask({purpose:'analysis',system:'test',input:'public metadata',validate:x=>x.ok?x:null});
   assert.equal(timedReview.ok,true);assert.equal(timedAnalysis.ok,true);
+  assert.deepEqual(timingBodies[0].chat_template_kwargs,{enable_thinking:false});
+  assert.equal(timingBodies[1].chat_template_kwargs,undefined);
+  assert.equal(timedReview.metrics[0].validationCounts.jsonFenceRemoved,1);
   assert.equal(timedReview.metrics[0].timeoutMs,60000);
   assert.equal(timedAnalysis.metrics[0].timeoutMs,20000);
   assert.equal(timedReview.metrics[0].headersMs,0);
