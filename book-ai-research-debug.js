@@ -22,7 +22,7 @@ function createResearchDebug({now=Date.now,secrets=[]}={}){
         json=json.split(encoded).join('[REDACTED_PROVIDER_KEY]');
       }
       const bytes=Buffer.byteLength(json,'utf8');
-      if(e.events.length>=12||e.bytes+bytes>MAX_BYTES){e.truncated=true;return;}
+      if(e.events.length>=18||e.bytes+bytes>MAX_BYTES){e.truncated=true;return;}
       e.events.push(JSON.parse(json));e.bytes+=bytes;
     }catch{e.truncated=true;}
   }
