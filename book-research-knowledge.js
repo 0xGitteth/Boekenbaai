@@ -678,7 +678,7 @@ async function analyzeBook({book,pages,coordinator,maxInputBytes,synthesis=false
 // The editorial reviewer receives the actual bounded sources and the writer's
 // draft. A malformed individual decision cannot erase useful proposals.
 function reviewDraft(original,evidence){
-  const sourceIds=claim=>[...new Set([claim,...(claim.support||[])].flatMap(c=>evidence.filter(e=>e.url===c.sourceUrl&&e.hash===c.sourceHash).map(e=>e.id)))];
+  const sourceIds=claim=>[...new Set([claim,...(claim.support||[])].flatMap(c=>evidence.filter(e=>e.url===c.sourceUrl&&(e.provider||null)===(c.sourceProvider||null)&&e.hash===c.sourceHash).map(e=>e.id)))];
   return original.map((c,id)=>({id,type:c.type,text:c.label,...(c.description?{description:c.description}:{}),relevance:c.relevance,sources:sourceIds(c),uncertain:c.uncertain===true}));
 }
 function reviewInput(book,evidence,original){
