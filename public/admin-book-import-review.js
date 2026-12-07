@@ -401,7 +401,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           const detail=make('details');detail.append(make('summary','','Oorspronkelijk AI-concept en beoordelingsbeslissingen'));
           const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.action]));
           const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd'};
-          (editorial.original||[]).forEach((c,i)=>detail.append(make('p','hint',(labels[decisions.get(i)]||'Niet beoordeeld')+' · '+c.type+': '+c.label)));
+          (editorial.original||[]).forEach((c,i)=>detail.append(make('p','hint',(labels[decisions.get(i)]||'Niet beoordeeld')+' · '+c.type+': '+c.label+(c.description?' · '+c.description:''))));
           item.append(detail);
         }
         if(data?.debug?.jobId===job.id){
@@ -510,6 +510,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           const input=make('input');input.type='checkbox';input.checked=checked||(job.state==='review'&&selectedClaims.get(job.id)?.has(claim.id)===true);input.disabled=checked||job.state!=='review';
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
           row.append(label);
+          if(claim.description)row.append(make('p','hint',claim.description));
           if(claim.reviewMode==='ai_synthesis'){
             row.append(make('p','hint','AI-boekinformatie: bronverwijzingen zijn aanwijzingen, geen onafhankelijke inhoudscontrole.'));
             if(claim.evidenceStatus==='unlinked')row.append(make('p','hint','Geen gekoppelde bron; controleer de informatie zelfstandig.'));
