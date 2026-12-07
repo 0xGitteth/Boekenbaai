@@ -393,15 +393,15 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           else if(job.error==='benchmark_unavailable')item.append(make('p','hint','Geen bruikbare modeluitvoer. Controleer de gratis quota en de modelconfiguratie; er is geen alternatief model gebruikt.'));
         }
         for(const metric of job.result?.analysisMetrics||[]){
-          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
+          item.append(make('p','hint',(metric.purpose==='review'?'Onafhankelijke beoordeling: ':'Analyse: ')+metric.model+' · '+metric.status+' · '+(metric.elapsedMs/1000).toFixed(2)+' s'+(Number.isFinite(metric.timeoutMs)?' / '+(metric.timeoutMs/1000)+' s time-outgrens':'')+' · '+(metric.reportedTokens??'onbekend')+' gemelde tokens · '+metric.reservedTokens+' gereserveerde tokens'+(metric.accountingUnit==='neurons'?' · '+metric.reservedUnits+' gereserveerde neurons':'')+modelDiagnostics(metric)+'.'));
         }
         const editorial=job.result?.editorialReview;
         if(editorial){
-          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Oorspronkelijk concept behouden.'));
+          item.append(make('p','hint',editorial.status==='reviewed'?'Onafhankelijke beoordeling voltooid: '+editorial.provider+' · '+editorial.model+' · '+(editorial.added||0)+' aanvullingen.':'Onafhankelijke beoordeling niet voltooid ('+editorial.status+'). Alleen het oorspronkelijke, nog niet onafhankelijk beoordeelde schrijversconcept is beschikbaar.'));
           const detail=make('details');detail.append(make('summary','','Oorspronkelijk AI-concept en beoordelingsbeslissingen'));
           const decisions=new Map((editorial.decisions||[]).map(d=>[d.id,d.action]));
           const labels={keep:'Behouden',uncertain:'Onzeker gemarkeerd',replace:'Gecorrigeerd',remove:'Verwijderd'};
-          (editorial.original||[]).forEach((c,i)=>detail.append(make('p','hint',(labels[decisions.get(i)]||'Niet beoordeeld')+' · '+c.type+': '+c.label)));
+          (editorial.original||[]).forEach((c,i)=>detail.append(make('p','hint',(labels[decisions.get(i)]||'Niet beoordeeld')+' · '+c.type+': '+c.label+(c.description?' · '+c.description:''))));
           item.append(detail);
         }
         if(data?.debug?.jobId===job.id){
@@ -510,6 +510,7 @@ import {deferredAdministrativeRows,requiresBookReview,countUnresolvedBookWarning
           const input=make('input');input.type='checkbox';input.checked=checked||(job.state==='review'&&selectedClaims.get(job.id)?.has(claim.id)===true);input.disabled=checked||job.state!=='review';
           const label=make('label','');label.append(input,document.createTextNode(' '+(typeNames[claim.type]||claim.type)+': '+claim.label));
           row.append(label);
+          if(claim.description)row.append(make('p','hint',claim.description));
           if(claim.reviewMode==='ai_synthesis'){
             row.append(make('p','hint','AI-boekinformatie: bronverwijzingen zijn aanwijzingen, geen onafhankelijke inhoudscontrole.'));
             if(claim.evidenceStatus==='unlinked')row.append(make('p','hint','Geen gekoppelde bron; controleer de informatie zelfstandig.'));

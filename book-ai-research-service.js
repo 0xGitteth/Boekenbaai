@@ -416,7 +416,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
   if(!getLiveBook(db,job)){job.state='stale';job.error='stale_book';settleBatch(store(db),job,now);return {ok:false,status:'stale_book'};}
   if(!result||typeof result!=='object'){job.state='error';job.error='research_error';settleBatch(store(db),job,now);return {ok:false,status:'research_error'};}
   const claims=(result.ok&&Array.isArray(result.claims)?result.claims:[]).filter(c=>c.identity===job.identity&&c.status==='proposed'&&validClaimContent(c))
-    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash,...(Array.isArray(c.support)?c.support.map(x=>[x.sourceUrl,x.sourceHash,x.quoteHash]):[])])}));
+    .slice(0,40).map(c=>({...c,id:digest([c.type,c.label,c.sourceUrl,c.sourceProvider||null,c.sourceHash,...(Array.isArray(c.support)?c.support.map(x=>[x.sourceUrl,x.sourceHash,x.quoteHash]):[]),...(c.description?[['description',c.description]]:[])])}));
   // Durable outputs contain only controlled proposals/diagnostics; no raw
   // search payload, prompt, source body, provider key or learner data.
   const previousAnalysis=Array.isArray(job.result?.analysisMetrics)?job.result.analysisMetrics:[];
@@ -535,7 +535,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,researchProtocol:16,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+    return {enabled,researchProtocol:17,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
       analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',limits:publicLimits(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),

@@ -124,11 +124,12 @@ async function main(){
   const restore=all(root).find(n=>n.textContent==='Vorige omslag herstellen');assert.ok(restore);assert.equal(restore.disabled,false);
   await restore.fire('click');
   assert.deepEqual(calls.find(c=>c.url.endsWith('/cover/rollback')).body,{confirm:true,auditId:'audit',revision:'cover-rev'});
-  info={...info,researchProtocol:14,jobs:[{...job,result:{...job.result,claims:[{...job.result.claims[0],sourceKind:'metadata',reviewMode:'ai_synthesis',evidenceStatus:'unlinked',uncertain:true,sourceUrl:null}]}}]};
+  info={...info,researchProtocol:14,jobs:[{...job,result:{...job.result,claims:[{...job.result.claims[0],sourceKind:'metadata',reviewMode:'ai_synthesis',evidenceStatus:'unlinked',uncertain:true,sourceUrl:null,description:'De verzorging van de paarden staat centraal.'}]}}]};
   await ui.refresh();
   assert.ok(all(root).some(n=>n.textContent.includes('Inhoudelijk onderzoeksprotocol 14')));
   assert.ok(all(root).some(n=>n.textContent.includes('Geen gekoppelde bron')));
   assert.ok(all(root).some(n=>n.textContent.includes('Onzeker voorstel')));
+  assert.ok(all(root).some(n=>n.textContent==='De verzorging van de paarden staat centraal.'));
   const synthCheck=all(root).find(n=>n.tag==='input'&&n.type==='checkbox');synthCheck.checked=true;await synthCheck.fire('change');
   await all(root).find(n=>n.textContent==='Geselecteerde voorstellen opslaan').fire('click');
   assert.equal(calls.filter(c=>c.url.endsWith('/approve')).at(-1).body.confirmFragments,true);

@@ -711,6 +711,72 @@ async function main(){
   assert.equal(cardResult.metrics[0].validationCounts.draftPartialSources,1);
   assert.ok(cardResult.metrics[0].reservedTokens<=8000);
   assert.equal(cardResult.metrics[0].reasoningEffort,'medium');
+  // Production PR472: four characters with name/role/description and
+  // two description-only fields were lost before editorial review.
+  // Synthetic content reproduces the shapes, not the private trace.
+  const sourceIds=typographyEvidence.map(s=>s.id);
+  const proseCard={bookCard:{
+    summary:{text:'Lina en haar broer werken in de manege en ontmoeten daar twee nieuwe vrienden.',sources:sourceIds},
+    character:[
+      {name:'Lina',role:'hoofdpersoon',description:'Verzorgt de paarden.',sources:sourceIds},
+      {name:'Sam',role:'broer',description:'Samen met zijn broer helpt hij bij de manege.',sources:[sourceIds[0]]},
+      {name:'Noor',role:'vriendin',description:'Oefent voor een wedstrijd.',sources:[sourceIds[1]],uncertain:true},
+      {name:'Jules',role:'tegenstander',description:'Wil de wedstrijd winnen.',sources:[sourceIds[1]]}
+    ],
+    setting:{description:'De manege aan de rand van het dorp.',sources:sourceIds,uncertain:true},
+    conflict:{description:'De vrienden verschillen van mening over de wedstrijd.',sources:[sourceIds[0]]},
+    theme:{text:'Vriendschap',description:'De vrienden helpen elkaar tijdens de wedstrijd.',sources:[sourceIds[1]]}
+  }};
+  const proseDiagnostics={},proseTrace={claims:[],assessments:[]};
+  const prose=validateAnalysisOutput({book,evidence:typographyEvidence,synthesis:true,value:proseCard,diagnostics:proseDiagnostics,trace:proseTrace});
+  assert.equal(prose.length,8);assert.equal(proseDiagnostics.invalidContent,undefined);
+  assert.deepEqual(prose.filter(c=>c.type==='character').map(c=>c.label),[
+    'Lina, hoofdpersoon: Verzorgt de paarden.',
+    'Sam: Samen met zijn broer helpt hij bij de manege.',
+    'Noor, vriendin: Oefent voor een wedstrijd.',
+    'Jules, tegenstander: Wil de wedstrijd winnen.'
+  ]);
+  assert.equal(prose[1].support[0].sourceUrl,typographyEvidence[1].url);
+  assert.equal(prose[3].uncertain,true);assert.equal(prose[5].uncertain,true);
+  assert.equal(prose[5].label,proseCard.bookCard.setting.description);
+  assert.equal(prose[6].label,proseCard.bookCard.conflict.description);
+  const friendship=prose[7];
+  assert.equal(friendship.label,'Vriendschap');
+  assert.equal(friendship.conceptId,conceptFor('Vriendschap').id);
+  assert.equal(friendship.description,proseCard.bookCard.theme.description);
+  const {reviewBook,approvedAdvisorTraits,researchTopicProjection}=require('../book-research-knowledge');
+  const approvedDb={aiBookResearch:{knowledge:{[require('node:crypto').createHash('sha256').update(JSON.stringify(friendship.identity)).digest('hex')]:{identity:friendship.identity,claims:[{...friendship,status:'approved'}]}}}};
+  assert.ok(researchTopicProjection(approvedDb,book).some(c=>c.id===friendship.conceptId));
+  assert.ok(new Map(approvedAdvisorTraits(approvedDb,book)).has('friendship'));
+  const reviewResult=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},
+    coordinator:{ask:async task=>{
+      const input=JSON.parse(task.input);
+      assert.equal(input.draft.length,8);
+      assert.equal(input.draft[1].text,prose[1].label);
+      assert.deepEqual(input.draft[1].sources,sourceIds);
+      assert.equal(input.draft[3].uncertain,true);
+      assert.equal(input.draft[5].type,'setting');assert.equal(input.draft[6].type,'conflict');
+      assert.equal(input.draft[2].text,prose[2].label);
+      assert.equal(input.draft[7].text,'Vriendschap');
+      assert.equal(input.draft[7].description,friendship.description);
+      return {ok:true,value:task.validate({decisions:input.draft.map(c=>({id:c.id,action:'keep'})),additions:[]})};
+    }}});
+  assert.deepEqual(reviewResult.value.claims,prose);
+  const updatedReview=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},coordinator:{ask:async task=>({ok:true,value:task.validate({decisions:prose.map((c,id)=>id===7?{id,action:'replace',replacement:{type:c.type,text:c.label,description:'De vrienden steunen elkaar.',sources:[sourceIds[1]]}}:{id,action:'keep'}),additions:[]})})}});
+  assert.equal(updatedReview.value.claims[7].conceptId,friendship.conceptId);
+  assert.equal(updatedReview.value.claims[7].description,'De vrienden steunen elkaar.');
+  // A Cloudflare review gets more time without changing reservations or the
+  // deadline for the writer. A mocked response needs no provider traffic.
+  const timingDb={};
+  const timingCoordinator=createCoordinator({providers:[cf],commit:async fn=>fn(timingDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:'{"ok":true}'}}]}))});
+  const timedReview=await timingCoordinator.ask({purpose:'review',system:'test',input:'public metadata',validate:x=>x.ok?x:null});
+  const timedAnalysis=await timingCoordinator.ask({purpose:'analysis',system:'test',input:'public metadata',validate:x=>x.ok?x:null});
+  assert.equal(timedReview.ok,true);assert.equal(timedAnalysis.ok,true);
+  assert.equal(timedReview.metrics[0].timeoutMs,60000);
+  assert.equal(timedAnalysis.metrics[0].timeoutMs,20000);
+  assert.equal(timedReview.metrics[0].headersMs,0);
+  assert.equal(timedReview.metrics[0].reservedUnits,timedAnalysis.metrics[0].reservedUnits);
+  assert.equal(timingDb.aiResearchQuota.cloudflare.day.requests,2);
   const provisional=prepareEvidence(book,[generic]);
   const unassessed={claims:[{type:'subject',label:'Paarden',relevance:'central',sourceId:'s1',quote:'manege'}]};
   assert.equal(proposals(book,provisional,unassessed),null);
