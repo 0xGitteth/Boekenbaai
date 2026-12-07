@@ -183,7 +183,7 @@ async function main(){
     assert.equal(result.editorialReview.original.length,3);
     assert.ok(result.editorialReview.original[0].label.includes('rivalen'));
     assert.equal(result.analysisMetrics[1].purpose,'review');
-    assert.equal(result.editorialReview.status,mode==='correct'?'reviewed':'no_provider');
+    assert.equal(result.editorialReview.status,mode==='correct'?'reviewed':'partial_review');
     if(mode==='correct'){
       assert.ok(result.claims[0].label.includes('oefenen samen'));
       assert.equal(result.claims[2].uncertain,true);
@@ -191,8 +191,9 @@ async function main(){
       assert.equal(result.editorialReview.added,1);
     }else{
       assert.equal(result.status,'partial');
-      assert.ok(result.claims[0].label.includes('rivalen'));
-      assert.equal(result.claims.length,3);
+      assert.ok(result.claims[0].label.includes('oefenen samen'));
+      assert.equal(result.claims[2].uncertain,true);
+      assert.equal(result.claims.length,4);
     }
   }
   const traceId=combinedJob.id;
