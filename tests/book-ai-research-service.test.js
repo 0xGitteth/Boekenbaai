@@ -196,6 +196,60 @@ async function main(){
       assert.equal(result.claims.length,4);
     }
   }
+  // Three-call workflow: one writer, a truly independent reviewer plan,
+  // bounded targeted Tavily searches and a final review with new evidence.
+  const independentDb=database(),independentCalls=[];let originalInput;
+  const gemma={...secondAI,id:'cloudflare',quotaAccount:'cf-editor',accountId:'a'.repeat(32),workersFreeVerified:true,models:['@cf/google/gemma-4-26b-a4b-it'],
+    limits:{requestsPerMinute:2,requestsPerDay:100,requestsPerMonth:3000,tokensPerMinute:2000,tokensPerDay:9000,tokensPerMonth:270000}};
+  const independentSettings={...combinedSettings,ai:[...combinedSettings.ai,gemma],reviewer:{provider:'cloudflare',model:gemma.models[0]}};
+  const independentService=createResearchService({settings:independentSettings,loadDb:()=>independentDb,commit:async fn=>fn(independentDb),now:()=>now,autoSchedule:false,
+    fetchImpl:async(url,options)=>{
+      const payload=JSON.parse(options.body);independentCalls.push({url,payload});
+      assert.ok(!options.body.includes('PRIVATE-COPY')&&!options.body.includes('private-learner'));
+      const respond=content=>new Response(JSON.stringify({usage:{total_tokens:900},choices:[{finish_reason:'stop',message:{content:'```json\n'+JSON.stringify(content)+'\n```'}}]}));
+      if(url.includes('tavily')){
+        const count=independentCalls.filter(c=>c.url.includes('tavily')).length;
+        assert.equal(independentDb.aiBookResearch.jobs[0].used.search,count);
+        const targeted=payload.query.includes('vertelperspectief')||payload.query.includes('relatie vriendin');
+        if(count>2){assert.equal(targeted,true);assert.ok(payload.query.includes(book.title)&&payload.query.includes(book.author));}
+        const passage=count<=2?story:count===3?'Testboek — Testauteur. Lina is zelf de ik-verteller; vanuit haar eigen perspectief vertelt ze over haar ervaringen en de training.':'Testboek — Testauteur. Lina en haar vriendin blijven bevriend en helpen elkaar bij de paardrijwedstrijd.';
+        return new Response(JSON.stringify({usage:{credits:1},results:[{title:book.title,url:'https://example.org/independent-'+count,content:passage}]}));
+      }
+      const input=JSON.parse(payload.messages[1].content);
+      if(url.includes('groq')){
+        originalInput=input;
+        return new Response(JSON.stringify({usage:{total_tokens:900},choices:[{finish_reason:'stop',message:{content:JSON.stringify({bookCard:{summary:{text:'Lina en haar vriendin zijn rivalen tijdens de paardrijwedstrijd.',sources:[input.sources[0].id]}}})}}]}));
+      }
+      assert.ok(url.includes('api.cloudflare.com'));
+      assert.deepEqual(payload.chat_template_kwargs,{enable_thinking:false});
+      if(independentCalls.filter(c=>c.url.includes('api.cloudflare.com')).length===1){
+        assert.deepEqual(input.sources,originalInput.sources);
+        assert.equal(input.draft.length,1);
+        return respond({queries:['vertelperspectief','relatie vriendin']});
+      }
+      assert.deepEqual(input.sources.slice(0,originalInput.sources.length),originalInput.sources);
+      const perspective=input.sources.find(s=>s.text.includes('ik-verteller')),friendship=input.sources.find(s=>s.text.includes('blijven bevriend'));
+      assert.ok(perspective&&friendship,'both new search directions must contribute actual source text');
+      return respond({decisions:[{id:0,action:'replace',replacement:{type:'summary',text:'Lina en haar vriendin helpen elkaar bij het trainen voor de paardrijwedstrijd.',sources:[friendship.id]}}],additions:[{type:'perspective',text:'Lina vertelt het verhaal in de ik-vorm.',sources:[perspective.id]}]});
+    },readPages:async()=>[]});
+  const independentBody={...combinedBody,limits:{...combinedBody.limits,maxAiRequests:3,maxQueries:4,maxSearchRequests:4,maxPages:8}};
+  assert.equal((await independentService.start(independentBody,actor)).ok,true);
+  assert.equal((await independentService.runOnce()).state,'review');
+  const independentJob=independentService.status(actor).jobs[0];
+  assert.equal(independentJob.used.ai,3);
+  assert.equal(independentJob.used.search,4);
+  assert.equal(independentJob.result.editorialReview.status,'reviewed');
+  assert.equal(independentJob.result.editorialReview.researchStatus,'searched');
+  assert.equal(independentJob.result.editorialReview.queriesUsed,2);
+  assert.equal(independentJob.result.editorialReview.additionalSources,2);
+  assert.ok(independentJob.result.claims.some(c=>c.type==='perspective'&&c.sourceUrl==='https://example.org/independent-3'));
+  assert.ok(independentJob.result.claims[0].label.includes('helpen elkaar'));
+  assert.equal(approvedKnowledge(independentDb,independentDb.books[0]).length,0);
+  assert.ok(!JSON.stringify(independentDb.aiBookResearch).includes('BRONTEKST_MARKER'));
+  assert.equal(independentDb.aiResearchQuota.cloudflare.day.requests,2);
+  assert.ok(independentDb.aiResearchQuota.cloudflare.day.tokens<=9000);
+  assert.ok(independentService.readDebug({jobId:independentJob.id},actor).trace.events.some(e=>e.stage==='request'&&e.body.max_tokens===512));
+  independentService.stop();
   const traceId=combinedJob.id;
   assert.equal(combinedService.status(actor).debug.available,true);
   assert.equal(combinedService.status('teacher').debug,null);
