@@ -395,6 +395,21 @@ for(const [type,aliases] of Object.entries({
   content_warning:['contentWarnings','inhoudswaarschuwingen']
 }))for(const alias of aliases)fieldAliases.set(fieldKey(alias),type);
 const editionOnly=new Set(['isbn','title','titel','author','auteur','pagecount','pages','paginatal','publisher','uitgever','publishedyear','publicationyear','jaar','language','taal','edition','editie','cover','omslag','barcode','series','serie'].map(fieldKey));
+// Normalize common descriptive shapes without losing roles, names or prose.
+// The independent reviewer must receive substantive proposals even when the
+// writer used description instead of text. Do not invent missing fields.
+function synthesisLabel(row,type){
+  const clean=value=>typeof value==='string'?value.trim():'';
+  const main=[row.text,row.label,row.value].map(clean).find(Boolean)||'';
+  const description=clean(row.description);
+  const prose=[...new Set([main,description].filter(Boolean))].join(' ');
+  if(type!=='character'&&type!=='character_development')return prose;
+  const name=clean(row.name),role=clean(row.role);
+  // Preserve separate character identity and role when they are not
+  // already written verbatim in the prose.
+  const prefix=[...new Set([name,role].filter(Boolean))].filter(value=>!norm(prose).includes(norm(value))).join(', ');
+  return [prefix,prose].filter(Boolean).join(': ');
+}
 function synthesisProposals(book,evidence,output,diagnostics={},trace=null){
   if(!targetFor(book)||!plainRow(output)){diagnostics.invalidEnvelope=1;return null;}
   const bump=key=>diagnostic(diagnostics,key);
@@ -436,8 +451,7 @@ function synthesisProposals(book,evidence,output,diagnostics={},trace=null){
     const field=fieldKey(row.field);
     if(editionOnly.has(field)){bump('editionFieldIgnored');decision('editionFieldIgnored');continue;}
     const recognized=fieldAliases.get(field),type=recognized||'key_fact';
-    let label=typeof row.text==='string'?row.text:typeof row.label==='string'?row.label:typeof row.value==='string'?row.value:'';
-    label=label.trim();
+    let label=synthesisLabel(row,type);
     if(!label||!validClaimContent({type,label})){bump('invalidContent');decision('invalidContent');continue;}
     // Bounded storage; keep an unusually long response as a flagged draft
     // rather than discarding an otherwise useful field.
