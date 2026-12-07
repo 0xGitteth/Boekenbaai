@@ -190,14 +190,17 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         try{permit=await commit(db=>reserveGate(db,()=>reserve(db,c,{tokens:requestTokens,model,now:now()}),purpose));}
         catch{return {ok:false,status:'ledger_unavailable',attempts,metrics};}
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
-        const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(60000,Math.max(1000,timeoutMs)));
+        // A full independent Cloudflare review may need longer than a short
+        // Groq analysis. Keep a single bounded request; no retry or extra quota.
+        const deadlineMs=c.id==='cloudflare'&&purpose==='review'?Math.max(1000,Math.min(60000,Math.max(timeoutMs,60000))):Math.min(60000,Math.max(1000,timeoutMs));
+        const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),deadlineMs);
         let outcome='invalid_response',mustBlock=false,reportedTokens=null;
         const startedAt=now(),validationCounts={};
-        let httpStatus=null,completionTokens=null,reasoningTokens=null,finishReason=null,errorType=null,errorCode=null;
+        let headersMs=null,httpStatus=null,completionTokens=null,reasoningTokens=null,finishReason=null,errorType=null,errorCode=null;
         const safeErrorValues=new Set(['invalid_request_error','authentication_error','permission_error','rate_limit_error','server_error','internal_server_error','json_validate_failed','model_not_found','model_decommissioned','model_permission_blocked_org','model_permission_blocked_project','rate_limit_exceeded','capacity_exceeded','context_length_exceeded']);
         const metric=status=>({provider:c.id,model,purpose,status,reservedTokens:requestTokens,reportedTokens,
           ...(c.id==='cloudflare'?{reservedUnits:permit.tokens,accountingUnit:'neurons'}:{}),
-          elapsedMs:Math.max(0,now()-startedAt),maxOutputTokens,inputBytes:Buffer.byteLength(input,'utf8'),
+          elapsedMs:Math.max(0,now()-startedAt),timeoutMs:deadlineMs,...(headersMs!==null?{headersMs}:{}),maxOutputTokens,inputBytes:Buffer.byteLength(input,'utf8'),
           responseFormat:format?'json_schema':structured?'json_object':'prompt_json',
           ...(structured?{reasoningEffort}:{}),
           ...(httpStatus!==null?{httpStatus}:{}),...(completionTokens!==null?{completionTokens}:{}),
@@ -214,6 +217,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
           capture?.({stage:'request',provider:c.id,model,body,context:debugContext});
           const res=await fetchImpl(endpoint(c),{method:'POST',headers:{Authorization:'Bearer '+c.apiKey,'Content-Type':'application/json'},
             body:JSON.stringify(body),signal:controller.signal,redirect:'error'});
+          headersMs=Math.max(0,now()-startedAt);
           if(Number.isInteger(res.status)&&res.status>=100&&res.status<=599)httpStatus=res.status;
           // Only fixed, allowlisted diagnostic codes leave this scope. The
           // error body/message may echo source text, model output or secrets.
