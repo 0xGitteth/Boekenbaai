@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict');
 const {neuronReservation,validConfig,reserve,createCoordinator,publicStatus}=require('../book-ai-coordinator');
 const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,readResearchCandidate}=require('../book-brave-fetch');
-const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
+const {createSearchCoordinator,researchBook,queryFor,extendReviewEvidence,recoverOriginalEvidence}=require('../book-research-search');
 const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 const compactResponse=({assessments,claims})=>({
@@ -11,6 +11,16 @@ const compactResponse=({assessments,claims})=>({
 });
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
+  const {createHash}=require('node:crypto');
+  const evidenceRow=(id,text,url)=>({id,text,url,provider:null,sourceKind:'candidate_page',hash:createHash('sha256').update(text).digest('hex')});
+  const gapOne=evidenceRow('s1','Eerste bron','https://example.org/1'),gapThree=evidenceRow('s3','Derde bron','https://example.org/3'),newPassage=evidenceRow('s1','Nieuwe bron','https://example.org/new');
+  const gapReview=extendReviewEvidence([gapOne,gapThree],[newPassage]);
+  assert.deepEqual(gapReview.map(e=>e.id),['s1','s3','s2']);
+  assert.equal(gapReview[1].hash,gapThree.hash);
+  assert.deepEqual(extendReviewEvidence([gapOne],[newPassage],['s1','s2','s3']).map(e=>e.id),['s1','s4']);
+  const descriptors=[{...gapThree,chars:Array.from(gapThree.text).length}];
+  assert.deepEqual(recoverOriginalEvidence(descriptors,[{...gapThree,id:'s1',text:gapThree.text+' met extra tekst'}]),[gapThree]);
+  assert.deepEqual(recoverOriginalEvidence(descriptors,[{...gapThree,text:'Andere bron'}]),[]);
   const c=config();
   assert.equal(validConfig({...c,freeOnlyVerified:false}),false);
   assert.equal(validConfig({...config('openrouter'),models:['paid/model']}),false);
