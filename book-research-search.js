@@ -2,13 +2,14 @@
 const {reserveBudget,block,boundedJson}=require('./book-ai-coordinator');
 const {safeCoverUrl}=require('./lib/cover-assets');
 const {discoverPages,parseResearchPage,rankResearchCandidates,cleanPublicResearchText}=require('./book-brave-fetch');
-const {targetFor,sourceReference,prepareAnalysisEvidence,analyzeBook,reviewBook}=require('./book-research-knowledge');
+const {targetFor,sourceReference,prepareAnalysisEvidence,prepareEvidence,analyzeBook,reviewBook,planReviewResearch}=require('./book-research-knowledge');
 const INTENTS=Object.freeze({
   isbn:'boek',description:'boek inhoud samenvatting',
   themes:'thema onderwerpen trefwoorden',analysis:'boekverslag analyse motieven',
   characters:'personages hoofdpersonen',reading:'leesniveau doelgroep',
   review:'recensie boekbespreking',series:'serie delen'
 });
+const REVIEW_INTENTS=['reviewone','reviewtwo'];
 const endpoints={exa:'https://api.exa.ai/search',tavily:'https://api.tavily.com/search'};
 const norm=x=>String(x??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('nl-NL');
 function validSearchConfig(c){
@@ -20,9 +21,13 @@ function validSearchConfig(c){
     &&['requestsPerMinute','requestsPerDay','requestsPerMonth','tokensPerMinute','tokensPerDay','tokensPerMonth']
       .every(k=>Number.isSafeInteger(c.limits?.[k])&&c.limits[k]>0&&c.limits[k]<=1000000000));
 }
-function queryFor(target,intent){
-  if(!target||!Object.hasOwn(INTENTS,intent))return '';
+function queryFor(target,intent,terms){
+  if(!target||!Object.hasOwn(INTENTS,intent)&&!REVIEW_INTENTS.includes(intent))return '';
   const clean=x=>String(x||'').replace(/[\r\n"<>]/g,' ').replace(/\s+/g,' ').trim();
+  if(REVIEW_INTENTS.includes(intent)){
+    if(typeof terms!=='string'||terms.length<3||terms.length>160||!/^[\p{L}\p{M}\p{N} '’.,()\-]+$/u.test(terms))return '';
+    return [clean(target.title),clean(target.author),clean(terms)].join(' ').trim().slice(0,600);
+  }
   if(intent==='isbn'&&/^\d{13}$/.test(target.isbn))return target.isbn;
   return [clean(target.title),clean(target.author),INTENTS[intent]].join(' ').trim().slice(0,600);
 }
@@ -58,14 +63,14 @@ function fragmentPage(target,candidate,provider){
 function createSearchCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=15000,reserveGate=(_db,run)=>run()}={}){
   if(typeof commit!=='function')throw Error('durable_commit_required');
   if(!Array.isArray(providers)||new Set(providers.map(p=>p?.id)).size!==providers.length)throw Error('duplicate_provider');
-  async function search(target,intent){
-    const query=queryFor(target,intent);
+  async function search(target,intent,terms){
+    const query=queryFor(target,intent,terms);
     if(!query)return {ok:false,status:'invalid_query'};
     const attempts=[];
     let lastEmpty=null;
     for(const c of providers){
       if(!validSearchConfig(c))continue;
-      let permit;try{permit=await commit(db=>reserveGate(db,()=>reserveBudget(db,c,{tokens:c.maxUnitsPerCall,now:now(),unit:c.id==='exa'?'microdollars':'credits'})));}
+      let permit;try{permit=await commit(db=>reserveGate(db,()=>reserveBudget(db,c,{tokens:c.maxUnitsPerCall,now:now(),unit:c.id==='exa'?'microdollars':'credits'}),REVIEW_INTENTS.includes(intent)?'review_search':'initial_search'));}
       catch{return {ok:false,status:'ledger_unavailable',attempts};}
       if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});continue;}
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(30000,Math.max(1000,timeoutMs)));
@@ -139,12 +144,15 @@ async function nextIntent(target,pages,used,coordinator){
   });
   return decision.ok?decision.value:fallback;
 }
-async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false,maxInputBytes,reviewer=null}={}){
+async function researchBook({book,searcher,coordinator,readPages=discoverPages,maxQueries=4,maxPages=8,initialPages=[],cachedSources=[],onCheckpoint=async()=>true,resumeFrom=null,reservePage=null,isPaused=()=>false,maxInputBytes,reviewer=null,reviewSlots=0}={}){
   const target=targetFor(book);
   if(!target||book.themesCleared===true)return {ok:false,status:'not_eligible'};
   if(!searcher||typeof searcher.search!=='function'||!Number.isInteger(maxQueries)||maxQueries<1||maxQueries>8
     ||!Number.isInteger(maxPages)||maxPages<1||maxPages>12)return {ok:false,status:'not_configured'};
-  const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x))),attempts=[];
+  const extra=reviewer&&Number.isSafeInteger(reviewSlots)?Math.max(0,Math.min(2,reviewSlots,maxQueries-2)):0;
+  const initialLimit=maxQueries-extra;
+  const pages=[],urls=new Set(),used=new Set((resumeFrom?.intents||[]).filter(x=>Object.hasOwn(INTENTS,x)||REVIEW_INTENTS.includes(x))),attempts=[];
+  const additionalPages=new Map();
   const priorCompleted=resumeFrom?.completedSearches||0;
   const cached=Array.isArray(cachedSources)?cachedSources.slice(0,6):[];
   const fragments=new Map(),researchCandidates=new Map();
@@ -218,14 +226,12 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     }
   }
   let stop='query_limit';
-  for(let i=used.size;i<maxQueries&&(!resumeFrom||attemptBudget.remaining>0)&&!halted();i++){
-    const intent=await nextIntent(target,allSources(),used,reviewer?null:coordinator);
-    if(halted())break;
-    if(!intent){stop='intents_exhausted';break;}
+  async function runSearch(intent,terms){
+    if(halted()||used.has(intent)||used.size>=maxQueries)return false;
     used.add(intent);
     await checkpoint('search_started');
-    const result=await searcher.search(target,intent);
-    if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');break;}
+    const result=await searcher.search(target,intent,terms);
+    if(!result.ok){attempts.push({intent,status:result.status,providers:result.attempts||[]});stop='search_unavailable';await checkpoint('search_finished');return false;}
     const ranked=rankResearchCandidates(result.pages,target);
     const candidates=ranked.filter(p=>!urls.has(p.url)&&!attemptBudget.visited.has(p.url));
     // A repeated URL may carry a new relevant excerpt in a different
@@ -233,6 +239,7 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     for(const candidate of ranked){
       const fragment=fragmentPage(target,candidate,result.provider);
       if(!fragment)continue;
+      if(terms&&additionalPages.size<8&&!additionalPages.has(fragment.sourceUrl))additionalPages.set(fragment.sourceUrl,fragment);
       const prior=fragments.get(fragment.sourceUrl);
       if(prior&&prior.researchText.length>=fragment.researchText.length)continue;
       if(!prior&&fragments.size>=6)continue;
@@ -250,15 +257,21 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
       // not consume all page attempts before the next search can run.
       const share=Math.min(attemptBudget.remaining,Math.ceil(attemptBudget.remaining/Math.max(1,maxQueries-used.size+1)));
       const queryBudget={...attemptBudget,remaining:share};
-      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic,onResearchCandidate:keepCandidate});}
+      try{found=await readPages({pages:candidates},target,{maxPages:Math.min(3,maxPages-pages.length,share),parsePage:parseResearchPage,attemptBudget:queryBudget,onDiagnostic:diagnostic,onResearchCandidate:p=>{const accepted=keepCandidate(p);if(terms&&accepted&&additionalPages.size<8)additionalPages.set(p.sourceUrl,p);return accepted;}});}
       catch{pageError=true;}
       finally{attemptBudget.remaining-=share-queryBudget.remaining;}
-      if(pageError){attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');continue;}
+      if(pageError){attempts.push({intent,provider:result.provider,status:'page_error'});if(!halted())pending.clear();await checkpoint('search_finished');return true;}
     }
-    for(const p of found)keep(p);
+    for(const p of found){keep(p);if(terms&&additionalPages.size<8)additionalPages.set(p.sourceUrl,p);}
     for(const url of pending)if(attemptBudget.visited.has(url)||urls.has(url)||!halted())pending.delete(url);
     attempts.push({intent,provider:result.provider,status:'searched',candidates:candidates.length,verified:found.length});
     await checkpoint('search_finished');
+    return true;
+  }
+  for(let i=[...used].filter(x=>Object.hasOwn(INTENTS,x)).length;i<initialLimit&&used.size<maxQueries&&(!resumeFrom||attemptBudget.remaining>0)&&!halted();i++){
+    const intent=await nextIntent(target,allSources(),used,reviewer?null:coordinator);
+    if(!intent){stop='intents_exhausted';break;}
+    if(!await runSearch(intent))break;
   }
   // Relevant public excerpts may inform explicitly marked review proposals;
   // no excerpt text enters the durable checkpoint or edition/cover evidence.
@@ -271,9 +284,37 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
   let claims=analysis.value,editorialReview=null;
   if(reviewer){
-    const reviewed=halted()?{ok:false,status:'paused'}:await reviewBook({book,evidence,analysis,coordinator:reviewer});
+    let reviewEvidence=evidence,researchStatus=extra?'not_started':'not_requested',queriesUsed=0;
+    const available=REVIEW_INTENTS.slice(0,extra).filter(intent=>!used.has(intent)).slice(0,Math.max(0,maxQueries-used.size));
+    if(available.length&&!halted()){
+      const planned=await planReviewResearch({book,evidence,analysis,coordinator:reviewer,maxQueries:available.length});
+      analysisDetails.analysisMetrics.push(...(planned.metrics||[]));
+      researchStatus=planned.ok?'no_additional_search_needed':planned.status||'planning_unavailable';
+      if(planned.ok&&planned.value.length){
+        researchStatus='searched';
+        for(const [index,terms] of planned.value.entries()){
+          if(halted()||!available[index]){researchStatus='partial_search';break;}
+          queriesUsed++;
+          if(!await runSearch(available[index],terms)){researchStatus='partial_search';break;}
+        }
+        // Preserve the writer's exact original source IDs and hashes. Use
+        // longer new passages for the reviewer, rather than clipping the
+        // original corpus again and invalidating its source references.
+        const existing=new Set(evidence.map(e=>e.hash));
+        const candidates=prepareEvidence(book,[...additionalPages.values()].sort((a,b)=>Number(a.sourceKind==='search_fragment')-Number(b.sourceKind==='search_fragment')).slice(0,6));
+        const extraEvidence=[];let bytes=0;
+        for(const e of candidates){
+          if(existing.has(e.hash)||evidence.some(old=>old.url===e.url&&old.text===e.text))continue;
+          const size=Buffer.byteLength(e.text,'utf8');
+          if(bytes+size>9000||extraEvidence.length>=4||evidence.length+extraEvidence.length>=12)continue;
+          existing.add(e.hash);bytes+=size;extraEvidence.push({...e,id:'s'+(evidence.length+extraEvidence.length+1)});
+        }
+        reviewEvidence=[...evidence,...extraEvidence];
+      }
+    }
+    const reviewed=halted()?{ok:false,status:'paused'}:await reviewBook({book,evidence:reviewEvidence,analysis,coordinator:reviewer});
     analysisDetails.analysisMetrics.push(...(reviewed.metrics||[]));
-    editorialReview={status:reviewed.ok?'reviewed':reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
+    editorialReview={status:reviewed.ok?(reviewed.value.partial?'partial_review':'reviewed'):reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,researchStatus,queriesUsed,additionalSources:reviewEvidence.length-evidence.length,...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
     if(reviewed.ok)claims=reviewed.value.claims;
   }
   return {ok:true,status:stop==='search_unavailable'||editorialReview&&editorialReview.status!=='reviewed'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims,
