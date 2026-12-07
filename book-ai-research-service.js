@@ -102,7 +102,7 @@ function limitsFor(input){
   return out;
 }
 function resumeRevision(job){
-  return digest([job.id,job.revision,job.state,job.used,job.checkpoint,job.finishedAt,job.resumeCount||0]);
+  return digest([job.id,job.revision,job.state,job.used,job.checkpoint,job.reviewProgress||null,job.finishedAt,job.resumeCount||0]);
 }
 function remainingPageAttempts(job){
   // Old draft jobs without the pre-request counter cannot safely reclaim
@@ -111,8 +111,11 @@ function remainingPageAttempts(job){
     ?job.limits.maxPages-job.used.pages:0;
 }
 function canResume(job){
-  return ['paused','interrupted'].includes(job.state)&&remainingPageAttempts(job)>0
-    &&job.used.ai<job.limits.maxAiRequests
+  if(!['paused','interrupted'].includes(job.state))return false;
+  // A checkpointed writer draft can always be finalized for manual review,
+  // even when an interrupted final request already consumed the allowance.
+  if(Array.isArray(job.reviewProgress?.original))return true;
+  return remainingPageAttempts(job)>0&&job.used.ai<job.limits.maxAiRequests
     &&(Boolean(job.checkpoint?.sourceUrls?.length||job.checkpoint?.candidateUrls?.length||job.checkpoint?.pendingUrls?.length)
       ||((job.checkpoint?.intents?.length||0)<job.limits.maxQueries&&job.used.search<job.limits.maxSearchRequests));
 }
@@ -286,13 +289,20 @@ function claimJob(db,now){
   job.state='running';job.lease=randomUUID();job.leaseUntil=now+LEASE_MS;
   return {job:structuredClone(job),book:structuredClone(book)};
 }
+function independentReviewSlots(limits,reviewEnabled){
+  return reviewEnabled&&limits.maxAiRequests>=3?Math.max(0,Math.min(2,limits.maxQueries-2,limits.maxSearchRequests-2)):0;
+}
 function reserveForJob(db,claim,kind,purpose,now,run,reviewEnabled=false){
   const job=store(db)?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now||!getLiveBook(db,job))
     return {ok:false,status:'stale_job'};
   const max=kind==='ai'?job.limits.maxAiRequests:job.limits.maxSearchRequests;
   // Do not let planning consume the final analysis allowance.
-  const ceiling=kind==='ai'&&purpose==='plan'?max-(reviewEnabled?2:1):kind==='ai'&&purpose==='analysis'&&reviewEnabled?max-1:max;
+  const extra=independentReviewSlots(job.limits,reviewEnabled);
+  const ceiling=kind==='ai'&&purpose==='plan'?max-(reviewEnabled?(extra?3:2):1)
+    :kind==='ai'&&purpose==='analysis'&&reviewEnabled?max-(extra?2:1)
+    :kind==='ai'&&purpose==='review_plan'?max-1
+    :kind==='search'&&purpose==='initial_search'&&extra?max-extra:max;
   if(job.used[kind]>=ceiling)return {ok:false,status:'job_limit'};
   const permit=run();
   if(permit?.ok){job.used[kind]++;job.leaseUntil=now+LEASE_MS;}
@@ -318,7 +328,15 @@ function recordCheckpoint(db,claim,checkpoint,now){
   const s=store(db),job=s?.jobs.find(j=>j.id===claim.id);
   if(!job||job.state!=='running'||job.lease!==claim.lease||job.leaseUntil<=now)return false;
   const book=getLiveBook(db,job);
-  if(!book||!['search_started','sources_pending','search_finished','analysis_ready'].includes(checkpoint?.phase))return false;
+  if(!book||!['search_started','sources_pending','search_finished','analysis_ready','review_ready'].includes(checkpoint?.phase))return false;
+  const progress=checkpoint.reviewProgress;
+  if(progress){
+    // This is an internal server checkpoint, never a request body. Save
+    // only normalized draft proposals and safe, bounded planning data.
+    if(!Array.isArray(progress.original)||progress.original.length>40||progress.original.some(c=>c.identity!==job.identity||c.status!=='proposed'||!validClaimContent(c))
+      ||!Array.isArray(progress.sourceRefs)||progress.sourceRefs.length>12||!Array.isArray(progress.metrics)||progress.metrics.length>job.limits.maxAiRequests
+      ||(progress.queries!==null&&(!Array.isArray(progress.queries)||progress.queries.length>2))||Buffer.byteLength(JSON.stringify(progress),'utf8')>2000000)return false;
+  }
   const target=targetFor(book);
   const urls=[...new Set([...(job.checkpoint?.sourceUrls||[]),...(Array.isArray(checkpoint.pages)?checkpoint.pages:[]).slice(0,12)
     .filter(p=>pageMatchesTarget(target,p)).map(p=>sourceReference(p.sourceUrl)).filter(Boolean)])].slice(0,12);
@@ -326,6 +344,7 @@ function recordCheckpoint(db,claim,checkpoint,now){
   const pageAttempts=checkpoint.pageAttempts;
   if(!Number.isSafeInteger(pageAttempts)||pageAttempts<0||pageAttempts>job.limits.maxPages
     ||pageAttempts<(job.used.pages||0))return false;
+  if(progress)job.reviewProgress=structuredClone(progress);
   job.used.pages=pageAttempts;
   // Never persist raw snippets, research text or prompts. Retain the verified
   // URLs, completed/started intent progress and exact edition observations.
@@ -433,8 +452,15 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     return {ok:true,state:job.state};
   }
   const newAnalysis=Array.isArray(result.analysisMetrics)?result.analysisMetrics:[];
-  if(previousAnalysis.length||newAnalysis.length)
-    job.result.analysisMetrics=[...previousAnalysis,...newAnalysis].slice(0,job.limits.maxAiRequests);
+  if(previousAnalysis.length||newAnalysis.length){
+    // A resumed editorial phase already includes its checkpointed metrics.
+    // Avoid counting the same call twice in the visible job result.
+    let overlap=0;
+    if(job.reviewProgress)for(let n=Math.min(previousAnalysis.length,newAnalysis.length);n>0;n--){
+      if(JSON.stringify(previousAnalysis.slice(-n))===JSON.stringify(newAnalysis.slice(0,n))){overlap=n;break;}
+    }
+    job.result.analysisMetrics=[...previousAnalysis,...newAnalysis.slice(overlap)].slice(0,job.limits.maxAiRequests);
+  }
   if(result.editorialReview)job.result.editorialReview=result.editorialReview;
   if(result.analysisModel)job.result.analysisModel=result.analysisModel;
   const beforeRevision=job.revision;
@@ -466,6 +492,7 @@ function finishJob(db,claim,result,now,{autoEdition=false,autoKnowledge=false,pr
     }
   }
   job.state=result.ok?'review':result.status==='paused'||result.status==='analysis_unavailable'?'paused':'complete';
+  if(job.state!=='paused')delete job.reviewProgress;
   if(!result.ok)job.error=result.status||'research_error';
   // Partial search success may still mean quota exhaustion. Stop the series.
   if(job.batchId&&result.status==='partial'&&store(db).batch?.state==='running'){
@@ -535,7 +562,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,researchProtocol:17,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+    return {enabled,researchProtocol:18,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
       analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',limits:publicLimits(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
@@ -554,7 +581,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
     }
     const chosen=benchmark?BENCHMARK_LIMITS:limitsFor(input?.limits);
     const capture=input?.debug===true;
-    if(capture&&(benchmark||!chosen||(chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&settings.reviewer))||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
+    if(capture&&(benchmark||!chosen||(chosen.maxAiRequests!==1&&!(chosen.maxAiRequests===2&&settings.reviewer)&&!(chosen.maxAiRequests===3&&independentReviewSlots(chosen,Boolean(settings.reviewer))))||chosen.maxCoverCandidates>0||chosen.maxIsbnLookups>0
       ||settings.autoKnowledge===true||settings.autoEdition===true||settings.autoCover===true||settings.autoCoverUpgrade===true))
       return {ok:false,status:'debug_requires_single_manual_trial'};
     const result=await commit(db=>paused()?{ok:false,status:'paused'}:enqueue(db,{actorId,bookId:input?.bookId,
@@ -659,9 +686,9 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       }
       const result=await researchBook({book:claim.book,coordinator,searcher,readPages,
         cachedSources:cachedResearchSources(loadDb(),claim.book),
-        maxInputBytes:settings.analysisInputBytes,reviewer,
+        maxInputBytes:settings.analysisInputBytes,reviewer,reviewSlots:independentReviewSlots(claim.job.limits,reviewEnabled),
         maxQueries:claim.job.limits.maxQueries,maxPages:claim.job.limits.maxPages,
-        resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages}:null,
+        resumeFrom:claim.job.resumeCount>0?{...(claim.job.checkpoint||{}),pageAttempts:claim.job.used.pages,reviewProgress:claim.job.reviewProgress||null}:null,
         isPaused:()=>stopped||paused(),
         reservePage:(url,revalidating)=>commit(db=>stopped||paused()?'paused':reservePageAttempt(db,claim.job,url,revalidating,now())),
         onCheckpoint:checkpoint=>commit(db=>recordCheckpoint(db,claim.job,checkpoint,now()))});

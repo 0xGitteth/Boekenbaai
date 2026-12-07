@@ -48,7 +48,12 @@ async function main(){
   assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.debug,true);
   aiLimit.value='3';await debugButton.fire('click');
   assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,beforeDual+1,'three debug calls remain blocked');
-  aiLimit.value='1';delete info.reviewer;
+  const queryLimit=all(root).find(n=>n.tag==='label'&&n.children.some(c=>c.textContent==='Maximaal aantal zoekrichtingen')).children.find(n=>n.tag==='input');
+  const searchLimit=all(root).find(n=>n.tag==='label'&&n.children.some(c=>c.textContent.startsWith('Maximaal aantal zoekverzoeken'))).children.find(n=>n.tag==='input');
+  queryLimit.value='4';searchLimit.value='4';await debugButton.fire('click');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,beforeDual+2);
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).at(-1).body.limits.maxAiRequests,3);
+  queryLimit.value='2';searchLimit.value='2';aiLimit.value='1';delete info.reviewer;
   info.debug={jobId:'job',available:true};await ui.refresh();
   await all(root).find(n=>n.textContent==='Debuggegevens bekijken').fire('click');
   const debugOutput=all(root).find(n=>n['aria-label']==='Tijdelijke AI-debuggegevens (JSON)');

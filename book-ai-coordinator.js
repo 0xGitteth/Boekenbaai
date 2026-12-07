@@ -164,7 +164,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
     }
     const attempts=[],metrics=[];
     // Capture only an opted-in text analysis, not planning or vision.
-    const capture=typeof onDebug==='function'&&['analysis','review'].includes(purpose)&&!imageData
+    const capture=typeof onDebug==='function'&&['analysis','review','review_plan'].includes(purpose)&&!imageData
       ?event=>{try{onDebug(event);}catch{}}:null;
     for(const c of providers){
       if(!validConfig(c))continue;
@@ -192,7 +192,7 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         if(!permit?.ok){attempts.push({provider:c.id,status:permit?.status||'quota'});break;}
         // A full independent Cloudflare review may need longer than a short
         // Groq analysis. Keep a single bounded request; no retry or extra quota.
-        const deadlineMs=c.id==='cloudflare'&&purpose==='review'?60000:Math.min(60000,Math.max(1000,timeoutMs));
+        const deadlineMs=c.id==='cloudflare'&&['review','review_plan'].includes(purpose)?60000:Math.min(60000,Math.max(1000,timeoutMs));
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),deadlineMs);
         let outcome='invalid_response',mustBlock=false,reportedTokens=null;
         const startedAt=now(),validationCounts={};
@@ -210,6 +210,9 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
         try{
           const body={model,messages:[{role:'system',content:instruction},{role:'user',content:imageData?[{type:'text',text:input},...imageData]:input}],
             [PROVIDERS[c.id].output]:maxOutputTokens,stream:false};
+          if(c.id==='cloudflare'&&model==='@cf/google/gemma-4-26b-a4b-it'&&['review','review_plan'].includes(purpose)&&!imageData){
+            body.chat_template_kwargs={enable_thinking:false};
+          }
           if(structured){
             body.reasoning_effort=reasoningEffort;
             body.response_format=format||{type:'json_object'};
@@ -257,7 +260,13 @@ function createCoordinator({providers=[],commit,fetchImpl=globalThis.fetch,now=D
               else if(typeof content==='string'&&content.length<=100000){
                 try{
                   let parsed;
-                  try{parsed=JSON.parse(content);}
+                  try{
+                    // A complete JSON document in a Markdown fence is still useful.
+                    // Do not recover partial/truncated generations or arbitrary prose.
+                    const fenced=['review','review_plan'].includes(purpose)&&content.trim().match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
+                    parsed=JSON.parse(fenced?fenced[1].trim():content);
+                    if(fenced)validationCounts.jsonFenceRemoved=1;
+                  }
                   catch{validationCounts.jsonSyntax=1;throw Error('json_syntax');}
                   outcome='invalid_schema';
                   const value=validate(parsed,validationCounts,capture);

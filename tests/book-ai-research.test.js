@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict');
 const {neuronReservation,validConfig,reserve,createCoordinator,publicStatus}=require('../book-ai-coordinator');
 const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,readResearchCandidate}=require('../book-brave-fetch');
-const {createSearchCoordinator,researchBook,queryFor}=require('../book-research-search');
+const {createSearchCoordinator,researchBook,queryFor,extendReviewEvidence,recoverOriginalEvidence}=require('../book-research-search');
 const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 const compactResponse=({assessments,claims})=>({
@@ -11,6 +11,16 @@ const compactResponse=({assessments,claims})=>({
 });
 async function main(){
   const time=Date.UTC(2026,11,3,12), db={};
+  const {createHash}=require('node:crypto');
+  const evidenceRow=(id,text,url)=>({id,text,url,provider:null,sourceKind:'candidate_page',hash:createHash('sha256').update(text).digest('hex')});
+  const gapOne=evidenceRow('s1','Eerste bron','https://example.org/1'),gapThree=evidenceRow('s3','Derde bron','https://example.org/3'),newPassage=evidenceRow('s1','Nieuwe bron','https://example.org/new');
+  const gapReview=extendReviewEvidence([gapOne,gapThree],[newPassage]);
+  assert.deepEqual(gapReview.map(e=>e.id),['s1','s3','s2']);
+  assert.equal(gapReview[1].hash,gapThree.hash);
+  assert.deepEqual(extendReviewEvidence([gapOne],[newPassage],['s1','s2','s3']).map(e=>e.id),['s1','s4']);
+  const descriptors=[{...gapThree,chars:Array.from(gapThree.text).length}];
+  assert.deepEqual(recoverOriginalEvidence(descriptors,[{...gapThree,id:'s1',text:gapThree.text+' met extra tekst'}]),[gapThree]);
+  assert.deepEqual(recoverOriginalEvidence(descriptors,[{...gapThree,text:'Andere bron'}]),[]);
   const c=config();
   assert.equal(validConfig({...c,freeOnlyVerified:false}),false);
   assert.equal(validConfig({...config('openrouter'),models:['paid/model']}),false);
@@ -765,13 +775,28 @@ async function main(){
   const updatedReview=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},coordinator:{ask:async task=>({ok:true,value:task.validate({decisions:prose.map((c,id)=>id===7?{id,action:'replace',replacement:{type:c.type,text:c.label,description:'De vrienden steunen elkaar.',sources:[sourceIds[1]]}}:{id,action:'keep'}),additions:[]})})}});
   assert.equal(updatedReview.value.claims[7].conceptId,friendship.conceptId);
   assert.equal(updatedReview.value.claims[7].description,'De vrienden steunen elkaar.');
+  const partialReview=await reviewBook({book,evidence:typographyEvidence,analysis:{value:prose},coordinator:{ask:async task=>({ok:true,value:task.validate({decisions:[{id:0,action:'keep'},{id:1,action:'replace',replacement:{type:'character',text:'Lina verzorgt paarden.',sources:[]}},{id:2,action:'remove',sources:[sourceIds[0]]}],additions:[{type:'fact',text:'De vrienden trainen voor een wedstrijd.',sources:[sourceIds[0]],relevance:'medium'},{type:'fact',text:'De uitgever van het boek is Moon.',sources:[sourceIds[0]]}]},{})})}});
+  assert.equal(partialReview.value.partial,true);
+  assert.equal(partialReview.value.claims.length,10);
+  assert.ok(partialReview.value.claims.some(c=>c.label==='Lina verzorgt paarden.'&&c.uncertain&&c.evidenceStatus==='unlinked'));
+  assert.equal(partialReview.value.claims[1].label,prose[1].label);
+  assert.equal(partialReview.value.claims[1].uncertain,true);
+  assert.equal(partialReview.value.claims[2].uncertain,true);
+  assert.equal(partialReview.value.decisions.find(d=>d.id===2).requestedAction,'remove');
+  assert.equal(partialReview.value.claims.at(-1).type,'key_fact');
   // A Cloudflare review gets more time without changing reservations or the
   // deadline for the writer. A mocked response needs no provider traffic.
-  const timingDb={};
-  const timingCoordinator=createCoordinator({providers:[cf],commit:async fn=>fn(timingDb),now:()=>time,fetchImpl:async()=>new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:'{"ok":true}'}}]}))});
+  const timingDb={},timingBodies=[];
+  const timingCoordinator=createCoordinator({providers:[cf],commit:async fn=>fn(timingDb),now:()=>time,fetchImpl:async(_url,options)=>{
+    const payload=JSON.parse(options.body);timingBodies.push(payload);
+    return new Response(JSON.stringify({usage:{total_tokens:30},choices:[{message:{content:payload.chat_template_kwargs?'```json\n{"ok":true}\n```':'{"ok":true}'}}]}));
+  }});
   const timedReview=await timingCoordinator.ask({purpose:'review',system:'test',input:'public metadata',validate:x=>x.ok?x:null});
   const timedAnalysis=await timingCoordinator.ask({purpose:'analysis',system:'test',input:'public metadata',validate:x=>x.ok?x:null});
   assert.equal(timedReview.ok,true);assert.equal(timedAnalysis.ok,true);
+  assert.deepEqual(timingBodies[0].chat_template_kwargs,{enable_thinking:false});
+  assert.equal(timingBodies[1].chat_template_kwargs,undefined);
+  assert.equal(timedReview.metrics[0].validationCounts.jsonFenceRemoved,1);
   assert.equal(timedReview.metrics[0].timeoutMs,60000);
   assert.equal(timedAnalysis.metrics[0].timeoutMs,20000);
   assert.equal(timedReview.metrics[0].headersMs,0);
