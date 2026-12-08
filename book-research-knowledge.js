@@ -424,6 +424,7 @@ function synthesisProposals(book,evidence,output,diagnostics={},trace=null){
   const grouped=plainRow(output.bookCard);
   if(grouped){
     for(const [field,value] of Object.entries(output.bookCard)){
+      if(field==='excludedSources')continue;
       if(editionOnly.has(fieldKey(field))){bump('editionFieldIgnored');continue;}
       for(const row of Array.isArray(value)?value:[value]){
         rows.push(typeof row==='string'?{field,text:row}:plainRow(row)?{...row,field}:null);
@@ -442,7 +443,10 @@ function synthesisProposals(book,evidence,output,diagnostics={},trace=null){
     }
   }else{diagnostics.invalidEnvelope=1;return null;}
   const byId=new Map(evidence.map(e=>[e.id,e]));
-  const excluded=new Set((Array.isArray(output.excludedSources)?output.excludedSources:[]).slice(0,24).map(normalizeSourceId));
+  const excluded=new Set();
+  for(const list of [output.excludedSources,grouped && output.bookCard.excludedSources]){
+    if(Array.isArray(list))for(const id of list.slice(0,24))excluded.add(normalizeSourceId(id));
+  }
   for(const entry of (Array.isArray(output.assessments)?output.assessments:Array.isArray(output.a)?output.a:[]).slice(0,24)){
     const id=normalizeSourceId(Array.isArray(entry)?entry[0]:entry?.sourceId);
     const match=enumText(Array.isArray(entry)?entry[1]:entry?.match);
