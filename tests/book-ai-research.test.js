@@ -695,10 +695,11 @@ async function main(){
             themes:[{text:'Vriendschap',sources:[ids[4]],relevance:'central'}],
             keywords:['Paarden',{text:'Wedstrijd',sources:[ids[1],'s99']}],
             setting:[{text:'De manege',sources:[ids[3]],uncertain:true}],
+            excludedSources:[ids[5]],
             conflict:[{text:'Voetbal in een ander boek',sources:[ids[5]]}],
             extra:{text:'Een aanvullende inhoudelijke opmerking.',sources:[ids[0]]},
             pageCount:{text:'999',sources:[ids[0]]}
-          },excludedSources:[ids[5]]
+          },excludedSources:[]
         })}}]}));
       }})
   });
