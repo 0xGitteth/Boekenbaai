@@ -712,12 +712,24 @@ function researchBodyBlocks(body){
     const value=cleanPublicResearchText(part,1500);
     if(!value||seen.has(value)||researchBoilerplate(value))continue;
     seen.add(value);
+    // A heading and its prose may share a single paragraph or even
+    // a heading element. Recognize a labelled prefix without discarding
+    // any text that follows it. Unlabelled prose remains untouched.
+    const inline=value.match(/^(.{1,100}?)\s*[:–-]\s*(\S[\s\S]*)$/u);
+    const inlinePriority=inline?sectionPriority(inline[1]):0;
     const explicit=sectionPriority(value);
-    if(inHeading||explicit){
+    let content=value;
+    if(inlinePriority){
+      section++;heading=inline[1];priority=inlinePriority;
+      content=inline[2];
+    }else if((inHeading||explicit)&&!inline){
       section++;heading=value;priority=explicit;
       continue;
+    }else if(inHeading){
+      // A descriptive heading can itself carry useful information.
+      section++;heading='';priority=0;
     }
-    blocks.push({value,heading,section,priority,order:blocks.length});
+    blocks.push({value:content,heading,section,priority,order:blocks.length});
     scanned+=value.length;
     if(blocks.length>=240||scanned>=100000)break;
   }
