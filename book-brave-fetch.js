@@ -688,6 +688,57 @@ function cleanPublicResearchText(value,max=2500){
     .replace(/(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|0\d{1,3})[\s.-]\d[\d\s.-]{6,12}\d/g,' ')
     .replace(/\s+/g,' ').trim().slice(0,max);
 }
+// Narrow housekeeping patterns, not a relevance or work-identity gate.
+// Keep unfamiliar material for the model; remove only standalone site UI.
+function researchBoilerplate(value){
+  return /^(?:het lijkt er op dat je browser advertenties blokkeert|het lijkt erop dat je browser advertenties blokkeert|scholieren\.com kan alleen bestaan door inkomsten van advertenties|we zouden het lief vinden als je de blokkade|please disable your ad ?blocker|advertentie(?:s)?$|advertisement(?:s)?$|accepteer alle cookies$|accept all cookies$|dit verslag is op .{0,180}(?:gepubliceerd|gemaakt door)|boekverslag van .{0,250} voor het vak .{0,60}$)/iu.test(value);
+}
+// Read beyond the site's introduction and order content sections before
+// peripheral material. Section labels are observed on the page, not inferred
+// facts. Within each section keep the original sequence of text.
+function researchBodyBlocks(body){
+  const blocks=[],seen=new Set();let inHeading=false,priority=0,heading='',section=0,scanned=0;
+  const sectionPriority=value=>{
+    const v=value.trim().replace(/^\d+[.)]?\s*/,'').replace(/[:.]\s*$/,'');
+    if(/^(?:samenvatting|korte samenvatting|uitgebreide samenvatting|inhoud(?: van (?:het boek|de roman|het verhaal))?|verhaal(?:lijn)?|plot|synopsis|flaptekst|summary|plot summary|samenfassung|handlung)(?:\s*[:–-].*)?$/iu.test(v))return 3;
+    if(/^(?:personages|hoofdpersonen|karakters|thema(?:'s|’s|s)?|motieven|vertelperspectief|perspectief|tijd en ruimte|tijd|ruimte|setting|opbouw|structuur|titelverklaring|analyse|bespreking|recensie|leesniveau|doelgroep|schrijfstijl|stijl|characters|themes|analysis|review|inhoudelijke analyse)(?:\s*[:–-].*)?$/iu.test(v))return 2;
+    return 0;
+  };
+  const tags=/<\/?(?:h[1-6]|p|div|section|article|main|dt|dd|li|blockquote|tr|th|td|br|figure|figcaption)\b[^>]*>/gi;
+  for(const part of body.replace(/\s+/g,' ').split(new RegExp('('+tags.source+')','gi'))){
+    if(!part)continue;
+    if(/^<\/?h[1-6]\b/i.test(part)){inHeading=!/^<\//.test(part);continue;}
+    if(/^<\/?(?:p|div|section|article|main|dt|dd|li|blockquote|tr|th|td|br|figure|figcaption)\b/i.test(part))continue;
+    const value=cleanPublicResearchText(part,1500);
+    if(!value||seen.has(value)||researchBoilerplate(value))continue;
+    seen.add(value);
+    const explicit=sectionPriority(value);
+    if(inHeading||explicit){
+      section++;heading=value;priority=explicit;
+      continue;
+    }
+    blocks.push({value,heading,section,priority,order:blocks.length});
+    scanned+=value.length;
+    if(blocks.length>=240||scanned>=100000)break;
+  }
+  return blocks;
+}
+function prioritizeResearchBody(blocks){
+  const ordered=[...blocks].sort((a,b)=>b.priority-a.priority||a.order-b.order);
+  const out=[],seen=new Set(),sections=new Set();
+  // Preserve a short observed identity line in unlabelled layouts.
+  const identity=blocks.find(b=>b.order<2&&b.priority===0&&b.value.length<=160);
+  if(identity){out.push(identity.value);seen.add(identity.value);}
+  for(const b of ordered){
+    if(seen.has(b.value))continue;
+    if(b.heading&&!sections.has(b.section)&&!seen.has(b.heading)){
+      out.push(b.heading);seen.add(b.heading);sections.add(b.section);
+    }
+    out.push(b.value);seen.add(b.value);
+    if(out.join('\n').length>=3000)break;
+  }
+  return out.join('\n');
+}
 function readResearchCandidate(html,url){
   if(typeof html!=='string'||html.length>700000)return null;
   let location;
@@ -706,20 +757,13 @@ function readResearchCandidate(html,url){
     .split(/<(?:div|section|ol|ul)\b[^>]*(?:id|class)\s*=\s*["'][^"']*\b(?:comments?|reacties|related-posts)\b[^"']*["'][^>]*>/i)[0]);
   const observedAuthor=cleanPublicResearchText(asOne(structured.author)||meta['book:author']||meta.author||'',180);
   const description=cleanPublicResearchText(asOne(structured.description)||meta.description||meta['og:description']||'',700);
-  const pieces=[];
-  // Prefer meaningful paragraphs, but allow ordinary div/plain text.
-  // Titles and author lines are included as observed, not copied from the target.
-  // Split on visible block boundaries rather than matching only selected
-  // elements. This keeps plain text and nested div/span bylines in their
-  // original order, alongside paragraphs, regardless of site layout.
-  for(const chunk of body.replace(/\s+/g,' ').split(/<\/?(?:h[1-6]|p|div|section|article|main|dt|dd|li|blockquote|tr|th|td|br|figure|figcaption)\b[^>]*>/gi)){
-    const value=cleanPublicResearchText(chunk,1200);
-    if(value&&!pieces.includes(value))pieces.push(value);
-    if(pieces.join('\n').length>=3000)break;
-  }
-  let prose=pieces.join('\n');
-  if(prose.length<140)prose=cleanPublicResearchText(body,2400);
-  const researchText=[heading,observedAuthor,description,prose].filter(Boolean).join('\n').slice(0,3000);
+  const blocks=researchBodyBlocks(body);
+  const prose=prioritizeResearchBody(blocks);
+  // A metadata description can contain real content, but not at the expense
+  // of a clearly labelled full summary. Preserve title and author first.
+  const observedDescription=researchBoilerplate(description)?'':description;
+  const content=blocks.some(b=>b.priority===3)?[prose,observedDescription]:[observedDescription,prose];
+  const researchText=[...new Set([heading,observedAuthor,...content].filter(Boolean))].join('\n').slice(0,3000);
   if(researchText.length<100||((researchText.match(/\p{L}+/gu)||[]).length<14))return null;
   return {confidence:'candidate',sourceKind:'candidate_page',sourceUrl:location.href,researchText};
 }
