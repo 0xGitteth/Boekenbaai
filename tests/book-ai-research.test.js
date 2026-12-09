@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict');
 const {neuronReservation,validConfig,reserve,createCoordinator,publicStatus}=require('../book-ai-coordinator');
 const {parseResearchPage,parseBookPage,discoverPages,rankResearchCandidates,readResearchCandidate}=require('../book-brave-fetch');
-const {createSearchCoordinator,researchBook,queryFor,extendReviewEvidence,recoverOriginalEvidence}=require('../book-research-search');
+const {createSearchCoordinator,researchBook,queryFor,extendReviewEvidence,expandReviewSources,recoverOriginalEvidence}=require('../book-research-search');
 const {conceptFor,listConcepts,normalizeSourceTerms,matchesConcept,targetFor,prepareEvidence,prepareAnalysisEvidence,validClaimContent,proposals,analyzeBook,pageMatchesTarget,needsIndependentReview}=require('../book-research-knowledge');
 const config=(id='groq')=>({id,enabled:true,freeOnlyVerified:true,quotaAccount:'test-account',apiKey:'mock-only',models:id==='openrouter'?['test/model:free']:['test-model'],limits:{requestsPerMinute:2,requestsPerDay:4,requestsPerMonth:6,tokensPerMinute:50000,tokensPerDay:100000,tokensPerMonth:150000}});
 const compactResponse=({assessments,claims})=>({
@@ -21,6 +21,11 @@ async function main(){
   const descriptors=[{...gapThree,chars:Array.from(gapThree.text).length}];
   assert.deepEqual(recoverOriginalEvidence(descriptors,[{...gapThree,id:'s1',text:gapThree.text+' met extra tekst'}]),[gapThree]);
   assert.deepEqual(recoverOriginalEvidence(descriptors,[{...gapThree,text:'Andere bron'}]),[]);
+  const expandedText=gapOne.text+' '+('Een langer waargenomen fragment uit dezelfde bron. '.repeat(12));
+  const expanded=expandReviewSources([gapOne,gapThree],[gapOne,gapThree],[evidenceRow('s1',expandedText,gapOne.url)],['s1','s3']);
+  assert.deepEqual(expanded.map(e=>e.id),['s1','s3','s2']);
+  assert.equal(expanded[0].hash,gapOne.hash);assert.equal(expanded[2].text,expandedText);
+  assert.equal(expanded[2].url,gapOne.url);
   const c=config();
   assert.equal(validConfig({...c,freeOnlyVerified:false}),false);
   assert.equal(validConfig({...config('openrouter'),models:['paid/model']}),false);
@@ -473,6 +478,19 @@ async function main(){
   assert.ok(mixed.researchText.includes('Roald Dahl'));
   assert.ok(mixed.researchText.includes('vriendelijke lerares'));
   assert.ok(!mixed.researchText.includes('FOREIGN_COMMENT'));
+  // A real-world layout can contain thousands of characters of introductory
+  // boilerplate before the labelled story and character sections.
+  const ad='Het lijkt er op dat je browser advertenties blokkeert. Scholieren.com kan alleen bestaan door inkomsten van advertenties.';
+  const longIntro=Array.from({length:24},(_,i)=>'<p>Website introductie '+i+' '+('Algemene uitleg over de website. '.repeat(12))+'</p>').join('');
+  const storyHtml='<main><h1>Testboek door Testauteur</h1><p>'+ad+'</p>'+longIntro+'<h2>Samenvatting</h2><p>Noor neemt de leiding over nadat haar broer vertrekt. Daardoor moet ze kiezen tussen haar school en het familiebedrijf.</p><h2>Personages</h2><p>Haar vriendin Lina helpt Noor met de moeilijke keuze.</p><h2>Reacties</h2><p>PRIVATE_COMMENT</p></main>';
+  const substantive=readResearchCandidate(storyHtml,'https://example.org/long-intro');
+  assert.ok(substantive.researchText.includes('Noor neemt de leiding over'));
+  assert.ok(substantive.researchText.includes('familiebedrijf'));
+  assert.ok(substantive.researchText.includes('vriendin Lina'));
+  assert.ok(!substantive.researchText.includes('advertenties blokkeert'));
+  assert.ok(!substantive.researchText.includes('PRIVATE_COMMENT'));
+  const budgeted=prepareAnalysisEvidence(book,[substantive,...Array.from({length:5},(_,i)=>({...substantive,sourceUrl:'https://example.org/intro-'+i,researchText:'Andere bron '+i+' '+('Een uitgebreide passage uit het werk met concrete gebeurtenissen. '.repeat(45))}))],3800,true);
+  assert.ok(budgeted.some(e=>e.text.includes('Noor neemt de leiding over')));
   const generic=readResearchCandidate(oddHtml,oddUrl);
   assert.equal(generic?.confidence,'candidate');assert.equal(generic?.sourceKind,'candidate_page');
   assert.ok(generic.researchText.includes('manege')&&generic.researchText.includes('Testauteur'));
