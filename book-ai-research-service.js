@@ -562,7 +562,7 @@ function createResearchService({settings=readResearchConfig(),loadDb,commit,paus
       if(!eligible(b)||seen.has(workKey(b)))continue;
       seen.add(workKey(b));books.push({id:b.id,...targetFor(b),revision:bookRevision(b)});
     }
-    return {enabled,researchProtocol:18,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
+    return {enabled,researchProtocol:19,reviewer:enabled?settings.reviewer||null:null,debug:activeAdmin(db,actorId)?debug.status(actorId):null,buildCommit:/^[a-f0-9]{40}$/i.test(process.env.SLIPLANE_COMMIT_HASH||'')?process.env.SLIPLANE_COMMIT_HASH:null,auto:{knowledge:enabled&&settings.autoKnowledge===true,edition:enabled&&settings.autoEdition===true,cover:enabled&&settings.autoCover===true,coverUpgrade:enabled&&settings.autoCoverUpgrade===true},
       analysisInputBytes:settings.analysisInputBytes??24000,batch:batchView(s),maxBatch:MAX_BATCH,benchmarkModels:enabled?benchmarkModels(settings):[],configError:settings.error||null,providers:(settings.ai||[]).map(c=>publicStatus(db,c)),
       searchProviders:(settings.search||[]).map(c=>{const x=db.aiResearchQuota?.[c.id];return {provider:c.id,
         unit:c.id==='exa'?'microdollars':'credits',limits:publicLimits(c),blocked:x?.blocked===true,day:x?.day||null,month:x?.month||null};}),
