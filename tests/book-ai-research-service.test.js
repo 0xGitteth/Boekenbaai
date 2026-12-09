@@ -199,6 +199,7 @@ async function main(){
   // Three-call workflow: one writer, a truly independent reviewer plan,
   // bounded targeted Tavily searches and a final review with new evidence.
   const independentDb=database(),independentCalls=[];let originalInput;
+  const fullOriginal='Testboek — Testauteur. Lina gaat met haar vriendin naar de manege en leert daar paardrijden. '+('Zij beschrijft de ervaringen tijdens de training en de voorbereiding op de wedstrijd. '.repeat(29))+' De beslissende keuze is dat Lina haar vriendin helpt wanneer die twijfelt. BRONTEKST_MARKER.';
   const gemma={...secondAI,id:'cloudflare',quotaAccount:'cf-editor',accountId:'a'.repeat(32),workersFreeVerified:true,models:['@cf/google/gemma-4-26b-a4b-it'],
     limits:{requestsPerMinute:2,requestsPerDay:100,requestsPerMonth:3000,tokensPerMinute:2000,tokensPerDay:9000,tokensPerMonth:270000}};
   const independentSettings={...combinedSettings,ai:[...combinedSettings.ai,gemma],reviewer:{provider:'cloudflare',model:gemma.models[0]}};
@@ -223,15 +224,25 @@ async function main(){
       assert.ok(url.includes('api.cloudflare.com'));
       assert.deepEqual(payload.chat_template_kwargs,{enable_thinking:false});
       if(independentCalls.filter(c=>c.url.includes('api.cloudflare.com')).length===1){
-        assert.deepEqual(input.sources,originalInput.sources);
+        assert.deepEqual(input.sources.slice(0,originalInput.sources.length),originalInput.sources);
+        assert.ok(!originalInput.sources.some(s=>s.text.includes('De beslissende keuze')));
+        const expanded=input.sources.find(s=>s.text.includes('De beslissende keuze'));
+        assert.ok(expanded,'planner receives a longer version of the already-read source');
+        assert.ok(expanded.sameSourceAs.includes(originalInput.sources[0].id));
         assert.equal(input.draft.length,1);
         return respond({queries:['vertelperspectief','relatie vriendin']});
       }
       assert.deepEqual(input.sources.slice(0,originalInput.sources.length),originalInput.sources);
+      const expanded=input.sources.find(s=>s.text.includes('De beslissende keuze'));
+      assert.ok(expanded&&expanded.sameSourceAs.includes(originalInput.sources[0].id));
       const perspective=input.sources.find(s=>s.text.includes('ik-verteller')),friendship=input.sources.find(s=>s.text.includes('blijven bevriend'));
       assert.ok(perspective&&friendship,'both new search directions must contribute actual source text');
       return respond({decisions:[{id:0,action:'replace',replacement:{type:'summary',text:'Lina en haar vriendin helpen elkaar bij het trainen voor de paardrijwedstrijd.',sources:[friendship.id]}}],additions:[{type:'perspective',text:'Lina vertelt het verhaal in de ik-vorm.',sources:[perspective.id]}]});
-    },readPages:async()=>[]});
+    },readPages:async(input,target,{onResearchCandidate})=>{
+      const url=input.pages[0]?.url;
+      if(url==='https://example.org/independent-1')onResearchCandidate({sourceUrl:url,confidence:'candidate',sourceKind:'candidate_page',researchText:fullOriginal});
+      return [];
+    }});
   const independentBody={...combinedBody,limits:{...combinedBody.limits,maxAiRequests:3,maxQueries:4,maxSearchRequests:4,maxPages:8}};
   assert.equal((await independentService.start(independentBody,actor)).ok,true);
   assert.equal((await independentService.runOnce()).state,'review');
@@ -242,6 +253,7 @@ async function main(){
   assert.equal(independentJob.result.editorialReview.researchStatus,'searched');
   assert.equal(independentJob.result.editorialReview.queriesUsed,2);
   assert.equal(independentJob.result.editorialReview.additionalSources,2);
+  assert.equal(independentJob.result.editorialReview.expandedOriginalSources,1);
   assert.ok(independentJob.result.claims.some(c=>c.type==='perspective'&&c.sourceUrl==='https://example.org/independent-3'));
   assert.ok(independentJob.result.claims[0].label.includes('helpen elkaar'));
   assert.equal(approvedKnowledge(independentDb,independentDb.books[0]).length,0);

@@ -147,18 +147,27 @@ async function nextIntent(target,pages,used,coordinator){
 }
 // Stable source IDs are provenance: clipping can leave gaps in the writer's
 // IDs. Never reuse one of those IDs, even if its passage cannot be recovered.
-function extendReviewEvidence(original,candidates,reserved=original.map(e=>e.id)){
+function extendReviewEvidence(original,candidates,reserved=original.map(e=>e.id),{maxExtra=4,maxBytes=9000}={}){
   const used=new Set([...reserved,...original.map(e=>e.id)]);
   const hashes=new Set(original.map(e=>e.hash)),extra=[];let bytes=0;
   for(const e of candidates){
     if(hashes.has(e.hash)||original.some(old=>old.url===e.url&&old.text===e.text))continue;
     const size=Buffer.byteLength(e.text,'utf8');
-    if(bytes+size>9000||extra.length>=4||original.length+extra.length>=12)continue;
+    if(bytes+size>maxBytes||extra.length>=maxExtra||original.length+extra.length>=12)continue;
     const id=Array.from({length:12},(_,i)=>'s'+(i+1)).find(id=>!used.has(id));
     if(!id)break;
     used.add(id);hashes.add(e.hash);bytes+=size;extra.push({...e,id});
   }
   return [...original,...extra];
+}
+// The writer's clipped source keeps its original hash and ID. Longer
+// observed versions are distinct passages from the SAME source, never new
+// independent sources. Give the editor the longer passage within a separate
+// fixed allowance, without another fetch or a new provider request.
+function expandReviewSources(reviewEvidence,writerEvidence,fullEvidence,reserved){
+  const candidates=fullEvidence.filter(e=>writerEvidence.some(old=>old.url===e.url&&old.provider===e.provider&&old.sourceKind===e.sourceKind
+    &&e.text.length>old.text.length+150&&e.text.startsWith(old.text)));
+  return extendReviewEvidence(reviewEvidence,candidates,reserved,{maxExtra:2,maxBytes:6000});
 }
 const sourceDescriptor=({id,url,provider,hash,sourceKind,text})=>({id,url,provider,hash,sourceKind,chars:Array.from(text).length});
 function recoverOriginalEvidence(refs,candidates){
@@ -322,9 +331,11 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
   await checkpoint('analysis_ready');
   if(halted())return {ok:false,status:'paused',attempts,sourceDiagnostics,coverage:fields(allSources()),...(progress?{analysisMetrics:progress.metrics}: {})};
   const recoveredCandidates=resumingReview?prepareEvidence(book,[...pages,...researchCandidates.values(),...cached].slice(0,12)):[];
-  const evidence=resumingReview?recoverOriginalEvidence(progress.sourceRefs,recoveredCandidates):prepareAnalysisEvidence(book,analysisSources(),maxInputBytes,true);
+  const writerSources=resumingReview?[]:analysisSources();
+  const fullWriterEvidence=resumingReview?recoveredCandidates:prepareEvidence(book,writerSources);
+  const evidence=resumingReview?recoverOriginalEvidence(progress.sourceRefs,recoveredCandidates):prepareAnalysisEvidence(book,writerSources,maxInputBytes,true);
   if(!evidence.length&&!resumingReview)return {ok:false,status:stop==='search_unavailable'?'paused':'no_evidence',attempts,sourceDiagnostics,coverage:fields(allSources())};
-  const analysis=resumingReview?{ok:true,value:progress.original,provider:progress.provider,model:progress.model,metrics:progress.metrics}:await analyzeBook({book,pages:analysisSources(),coordinator,maxInputBytes,synthesis:true});
+  const analysis=resumingReview?{ok:true,value:progress.original,provider:progress.provider,model:progress.model,metrics:progress.metrics}:await analyzeBook({book,pages:writerSources,coordinator,maxInputBytes,synthesis:true});
   const analysisDetails={sourceCount:resumingReview?progress.sourceRefs.length:evidence.length,fragmentSourceCount:(resumingReview?progress.sourceRefs:evidence).filter(e=>e.sourceKind==='search_fragment').length,candidatePageCount:(resumingReview?progress.sourceRefs:evidence).filter(e=>e.sourceKind==='candidate_page').length,analysisMetrics:[...(analysis.metrics||[])]};
   if(!analysis.ok)return {ok:false,status:'analysis_unavailable',...analysisDetails,attempts,sourceDiagnostics,coverage:fields(allSources())};
   if(reviewer&&!progress){
@@ -338,7 +349,9 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     const available=REVIEW_INTENTS.slice(0,extra).filter(intent=>!used.has(intent)).slice(0,Math.max(0,maxQueries-used.size));
     if(progress.queries===null){
       if(available.length&&reviewer){
-        const planningEvidence=resumingReview?extendReviewEvidence(evidence,recoveredCandidates,progress.sourceRefs.map(e=>e.id)):evidence;
+        const reserved=progress.sourceRefs.map(e=>e.id);
+        const planningBase=resumingReview?extendReviewEvidence(evidence,recoveredCandidates,reserved):evidence;
+        const planningEvidence=expandReviewSources(planningBase,evidence,fullWriterEvidence,reserved);
         const planned=await planReviewResearch({book,evidence:planningEvidence,analysis,coordinator:reviewer,maxQueries:available.length});
         analysisDetails.analysisMetrics.push(...(planned.metrics||[]));
         // A pause before a request is reserved leaves the plan pending.
@@ -360,8 +373,11 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     const groups=[...additionalPages.values()].map(group=>[...group.values()].sort((a,b)=>Number(a.sourceKind==='search_fragment')-Number(b.sourceKind==='search_fragment')));
     const selected=[];for(let i=0;i<6;i++)for(const group of groups)if(group[i])selected.push(group[i]);
     const candidates=[...prepareEvidence(book,selected.slice(0,8)),...recoveredCandidates];
-    const reviewEvidence=extendReviewEvidence(evidence,candidates,progress.sourceRefs.map(e=>e.id));
-    const extraSources=reviewEvidence.length-evidence.length;
+    const reserved=progress.sourceRefs.map(e=>e.id);
+    const reviewBase=extendReviewEvidence(evidence,candidates,reserved);
+    const extraSources=reviewBase.length-evidence.length;
+    const reviewEvidence=expandReviewSources(reviewBase,evidence,fullWriterEvidence,reserved);
+    const expandedOriginalSources=reviewEvidence.length-reviewBase.length;
     let researchStatus=progress.researchStatus;
     if(researchStatus==='searched'&&!extraSources)researchStatus='no_new_sources';
     // On restart original search excerpts may no longer be recoverable.
@@ -374,11 +390,11 @@ async function researchBook({book,searcher,coordinator,readPages=discoverPages,m
     const reviewed=reviewer?await reviewBook({book,evidence:reviewEvidence,analysis:reviewAnalysis,coordinator:reviewer}):{ok:false,status:'not_configured'};
     analysisDetails.analysisMetrics.push(...(reviewed.metrics||[]));
     if(halted()&&!reviewed.ok&&!reviewed.metrics?.length)return pausedResult();
-    editorialReview={status:reviewed.ok?(reviewed.value.partial?'partial_review':'reviewed'):reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,researchStatus,queriesUsed:REVIEW_INTENTS.filter(intent=>used.has(intent)).length,additionalSources:extraSources,...(resumingReview?{recoveredOriginalSources:evidence.length}:{}),...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
+    editorialReview={status:reviewed.ok?(reviewed.value.partial?'partial_review':'reviewed'):reviewed.status||'unavailable',provider:reviewed.provider||null,model:reviewed.model||null,original:analysis.value,researchStatus,queriesUsed:REVIEW_INTENTS.filter(intent=>used.has(intent)).length,additionalSources:extraSources,expandedOriginalSources,...(resumingReview?{recoveredOriginalSources:evidence.length}:{}),...(reviewed.ok?{decisions:reviewed.value.decisions,added:reviewed.value.added}:{})};
     claims=reviewed.ok?reviewed.value.claims:reviewAnalysis.value;
   }
   const researchIncomplete=editorialReview&&!['not_requested','no_additional_search_needed','searched'].includes(editorialReview.researchStatus);
   return {ok:true,status:stop==='search_unavailable'||researchIncomplete||editorialReview&&editorialReview.status!=='reviewed'?'partial':'proposed',attempts,sourceDiagnostics,coverage:fields(allSources()),claims,
      analysisProvider:analysis.provider||null,analysisModel:analysis.model||null,...analysisDetails,...(editorialReview?{editorialReview}:{})};
 }
-module.exports={extendReviewEvidence,recoverOriginalEvidence,INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};
+module.exports={extendReviewEvidence,expandReviewSources,recoverOriginalEvidence,INTENTS,validSearchConfig,queryFor,candidateRows,createSearchCoordinator,nextIntent,researchBook};
