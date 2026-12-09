@@ -489,6 +489,17 @@ async function main(){
   assert.ok(substantive.researchText.includes('vriendin Lina'));
   assert.ok(!substantive.researchText.includes('advertenties blokkeert'));
   assert.ok(!substantive.researchText.includes('PRIVATE_COMMENT'));
+  const inlineStory='Noor neemt de leiding over nadat haar broer vertrekt. Daardoor moet ze kiezen tussen haar school en het familiebedrijf.';
+  for(const [i,markup] of [
+    '<p>Samenvatting: '+inlineStory+'</p>',
+    '<h2>Samenvatting</h2><p>Samenvatting: '+inlineStory+'</p>',
+    '<p><strong>Samenvatting:</strong> '+inlineStory+'</p>',
+    '<h2>Samenvatting – '+inlineStory+'</h2>',
+    '<p>Samenvatting - '+inlineStory+'</p>'
+  ].entries()){
+    const parsed=readResearchCandidate('<main><h1>Testboek door Testauteur</h1>'+markup+'</main>','https://example.org/inline-'+i);
+    assert.ok(parsed?.researchText.includes(inlineStory),'inline section prose must survive even without a following paragraph');
+  }
   const budgeted=prepareAnalysisEvidence(book,[substantive,...Array.from({length:5},(_,i)=>({...substantive,sourceUrl:'https://example.org/intro-'+i,researchText:'Andere bron '+i+' '+('Een uitgebreide passage uit het werk met concrete gebeurtenissen. '.repeat(45))}))],3800,true);
   assert.ok(budgeted.some(e=>e.text.includes('Noor neemt de leiding over')));
   const generic=readResearchCandidate(oddHtml,oddUrl);
