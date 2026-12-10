@@ -166,4 +166,17 @@ async function runResearchExperiment({book,plan,search,synthesize}={}){
   })).filter(d=>d.unknownSources.length||!d.linkedSources.length);
   return {...result('candidate_card',card),diagnostics};
 }
-module.exports={LIMITS,tavilyRequest,parseResults,createRawSearchAdapter,parsePlan,parseCard,runResearchExperiment};
+// The existing coordinator owns the durable provider quota, accounting,
+// network timeout and response parsing. A live benchmark must pin exactly
+// one provider/model and wire an experiment-scoped reserve gate.
+function createModelResearchAdapter(coordinator){
+  if(typeof coordinator?.ask!=='function')throw Error('coordinator_required');
+  async function ask({system,input},purpose,maxOutputTokens,validate){
+    const result=await coordinator.ask({system,input:JSON.stringify(input),purpose,maxOutputTokens,validate,reasoningEffort:'medium'});
+    if(!result?.ok)throw Error('model_request_unavailable');
+    return result.value;
+  }
+  return {plan:task=>ask(task,'review_plan',512,parsePlan),
+    synthesize:task=>ask(task,'review',4096,parseCard)};
+}
+module.exports={LIMITS,tavilyRequest,parseResults,createRawSearchAdapter,parsePlan,parseCard,runResearchExperiment,createModelResearchAdapter};
