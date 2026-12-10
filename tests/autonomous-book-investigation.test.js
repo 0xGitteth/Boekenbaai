@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {LIMITS,tavilyRequest,parseResults,parsePlan,runResearchExperiment}=require('../research/autonomous-book-investigation');
+const {LIMITS,tavilyRequest,parseResults,parsePlan,runResearchExperiment,createRawSearchAdapter,createModelResearchAdapter}=require('../research/autonomous-book-investigation');
 async function main(){
   const book={title:'Testboek',author:'Testauteur'};
   const req=tavilyRequest(book,'personages afloop');
@@ -16,6 +16,28 @@ async function main(){
   assert.equal(parseResults({...payload,usage:{credits:2}}),null);
   assert.equal(parseResults({...payload,usage:undefined}),null);
   assert.deepEqual(parsePlan({done:false,queries:['goede zoekvraag','https://evil.example/'],read:[{id:'https://evil.example',offset:0}]}),{done:false,queries:['goede zoekvraag'],read:[]});
+  const config={id:'tavily',enabled:true,freeOnlyVerified:true,quotaAccount:'fixture-tavily',apiKey:'fixture-only',maxUnitsPerCall:1,
+    limits:{requestsPerMinute:4,requestsPerDay:4,requestsPerMonth:4,tokensPerMinute:4,tokensPerDay:4,tokensPerMonth:4}};
+  const db={};let fetched=0;
+  const adapter=createRawSearchAdapter({config,commit:async fn=>fn(db),reserveGate:(_db,run)=>run(),now:()=>1700000000000,
+    fetchImpl:async(url,options)=>{
+      fetched++;assert.equal(url,'https://api.tavily.com/search');assert.equal(db.aiResearchQuota.tavily.day.tokens,fetched);
+      const body=JSON.parse(options.body);assert.equal(body.search_depth,'basic');assert.equal(body.include_raw_content,'text');
+      return new Response(JSON.stringify(fetched===1?payload:{...payload,usage:{credits:2}}));
+    }});
+  assert.equal((await adapter(book,'inhoud')).ok,true);
+  assert.equal((await adapter(book,'gevolgen')).status,'usage_or_response_unverified');
+  assert.equal(db.aiResearchQuota.tavily.blocked,true);
+  assert.equal((await adapter(book,'afloop')).ok,false);assert.equal(fetched,2);
+  assert.throws(()=>createRawSearchAdapter({config,commit:async fn=>fn(db)}),/durable_gate/);
+  const modelCalls=[];
+  const modelAdapter=createModelResearchAdapter({ask:async opts=>{
+    modelCalls.push(opts);assert.equal(typeof opts.input,'string');
+    return {ok:true,value:opts.validate(opts.purpose==='review_plan'?{queries:[],read:[],done:true}:{bookCard:[{type:'summary',text:'Voorlopig.',sources:['s1']}]})};
+  }});
+  assert.equal((await modelAdapter.plan({system:'test',input:{book}})).done,true);
+  assert.equal((await modelAdapter.synthesize({system:'test',input:{book}})).bookCard.length,1);
+  assert.deepEqual(modelCalls.map(x=>x.purpose),['review_plan','review']);
   let turn=0,searches=0,final=0;
   const result=await runResearchExperiment({book,
     plan:async({input})=>{
@@ -40,6 +62,7 @@ async function main(){
     }
   });
   assert.equal(result.status,'candidate_card');
+  assert.deepEqual(result.diagnostics,[]);
   assert.deepEqual(result.used,{plans:3,searches:2,reads:2,synthesis:1});
   assert.equal(searches,2);assert.equal(final,1);
   assert.ok(!JSON.stringify(result).includes('BELANGRIJKE BESLISSING'));
