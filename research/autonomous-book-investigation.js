@@ -4,7 +4,7 @@
 const {targetFor,sourceReference}=require('../book-research-knowledge');
 const {validSearchConfig}=require('../book-research-search');
 const {reserveBudget,block,boundedJson}=require('../book-ai-coordinator');
-const LIMITS=Object.freeze({plans:3,searches:4,reads:6,candidates:16,sourceChars:24000,windowChars:3200,evidenceBytes:18000});
+const LIMITS=Object.freeze({plans:3,searches:4,reads:6,candidates:16,sourceChars:24000,windowChars:3200,evidenceBytes:24000,previewChars:360});
 const isObject=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const bytes=x=>Buffer.byteLength(x,'utf8');
 const clip=(x,n)=>Array.from(x).slice(0,n).join('');
@@ -82,19 +82,19 @@ async function runResearchExperiment({book,plan,search,synthesize}={}){
   const used={plans:0,searches:0,reads:0,synthesis:0},history=[],sources=[],seenQueries=new Set();
   const result=(status,card=null)=>({status,used:{...used},history,card,
     sourceIndex:sources.map(({id,title,url,rawTruncated,raw,windows})=>({id,title,url,rawTruncated,availableChars:Array.from(raw).length,windows:windows.map(({offset,end})=>({offset,end}))}))});
-  const evidence=()=>sources.filter(s=>s.snippet||s.windows.length).map(({id,url,title,snippet,windows,rawTruncated})=>({id,url,title,snippet,rawTruncated,windows}));
+  const evidence=()=>sources.filter(s=>s.snippet||s.windows.length).map(({id,url,title,snippet,windows,rawTruncated})=>({id,url,title,snippet:windows.length?clip(snippet,LIMITS.previewChars):snippet,rawTruncated,windows}));
   const context=()=>({book:target,history,remaining:{plans:LIMITS.plans-used.plans,searches:used.plans===LIMITS.plans?0:LIMITS.searches-used.searches,reads:LIMITS.reads-used.reads},
-    sources:sources.map(({id,url,title,snippet,raw,rawTruncated,windows})=>({id,url,title,snippet,availableChars:Array.from(raw).length,rawTruncated,windows}))});
+    sources:sources.map(({id,url,title,snippet,raw,rawTruncated,windows})=>({id,url,title,snippet:clip(snippet,LIMITS.previewChars),availableChars:Array.from(raw).length,rawTruncated,windows}))});
   function add(row){
     const url=sourceReference(row?.url);
     if(!url)return;
-    const old=sources.find(s=>s.url===url),title=clean(row.title,250),snippet=clean(row.snippet,1600),raw=clean(row.raw,LIMITS.sourceChars);
+    const old=sources.find(s=>s.url===url),title=clean(row.title,250),snippet=clean(row.snippet,800),raw=clean(row.raw,LIMITS.sourceChars);
     if(!title||!snippet&&!raw)return;
     if(old){
       // A repeated source does not become an independent confirmation.
       // Never replace text after a window has already been read.
       if(!old.raw&&raw){old.raw=raw;old.rawTruncated=row.rawTruncated===true;}
-      if(!old.snippet&&snippet)old.snippet=snippet;
+      if(!old.snippet&&snippet){old.snippet=snippet;if(bytes(JSON.stringify(evidence()))>LIMITS.evidenceBytes)old.snippet='';}
       return;
     }
     if(sources.length>=LIMITS.candidates)return;
@@ -109,10 +109,22 @@ async function runResearchExperiment({book,plan,search,synthesize}={}){
     if(!s||s.windows.some(w=>w.offset===offset))return;
     const chars=Array.from(s.raw);
     if(offset>=chars.length)return;
-    const end=Math.min(chars.length,offset+LIMITS.windowChars);
+    let end=Math.min(chars.length,offset+LIMITS.windowChars);
     const window={offset,end,text:chars.slice(offset,end).join('')};
     s.windows.push(window);
-    if(bytes(JSON.stringify(evidence()))>LIMITS.evidenceBytes){s.windows.pop();return;}
+    // Keep source metadata intact and shrink only the requested text window.
+    // The returned end position is explicit, so the model can request a
+    // different part later rather than assume it read the entire source.
+    if(bytes(JSON.stringify(evidence()))>LIMITS.evidenceBytes){
+      let lo=offset,hi=end;
+      while(lo<hi){
+        const mid=Math.ceil((lo+hi)/2);
+        window.end=mid;window.text=chars.slice(offset,mid).join('');
+        if(bytes(JSON.stringify(evidence()))<=LIMITS.evidenceBytes)lo=mid;else hi=mid-1;
+      }
+      end=lo;window.end=end;window.text=chars.slice(offset,end).join('');
+      if(end-offset<120){s.windows.pop();return;}
+    }
     used.reads++;history.push({action:'read',id,offset,end});
   }
   for(let i=0;i<LIMITS.plans;i++){
@@ -145,6 +157,13 @@ async function runResearchExperiment({book,plan,search,synthesize}={}){
   try{card=parseCard(await synthesize({system:WRITER,input:{book:target,sources:evidence()}}));}
   catch{return result('synthesis_failed');}
   if(!card)return result('invalid_card');
-  return result('candidate_card',card);
+  // Unlinked or unknown source IDs do not disappear into a successful-looking
+  // result. Preserve the text for evaluation but flag its evidence status.
+  const allowed=new Set(evidence().map(s=>s.id));
+  const diagnostics=card.bookCard.map((row,index)=>({index,
+    unknownSources:row.sources.filter(id=>!allowed.has(id)),
+    linkedSources:row.sources.filter(id=>allowed.has(id))
+  })).filter(d=>d.unknownSources.length||!d.linkedSources.length);
+  return {...result('candidate_card',card),diagnostics};
 }
 module.exports={LIMITS,tavilyRequest,parseResults,createRawSearchAdapter,parsePlan,parseCard,runResearchExperiment};
